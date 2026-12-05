@@ -41,7 +41,7 @@ pub enum Stamp {
     GuestMonotonic(u64),
     /// Wall time, Unix ns.
     Wall(u64),
-    /// Host `mach_absolute_time` ticks (iOS `machTimestamp`).
+    /// Host mach *continuous* time ticks (iOS `machTimestamp`; they count the host's sleep).
     HostTicks(u64),
 }
 
@@ -269,6 +269,10 @@ pub struct Clocks<'a> {
     pub guest: &'a GuestClock,
     /// Apple's `mach_timebase_info`; `None` on an Android-only recording.
     pub timebase: Option<Timebase>,
+    /// How far the host's mach continuous clock (what `machTimestamp` counts, sleep included) is
+    /// ahead of its uptime clock, in nanoseconds (`sim_hostclock::continuous_offset_ns`, read once
+    /// when the tap starts). 0 on a host that never slept.
+    pub continuous_offset_ns: u64,
 }
 
 /// `line` on the recording clock, and the warning it raises, if any. The time is the host's
@@ -290,7 +294,9 @@ pub fn map_stamp(line: &LogLine, clocks: &Clocks<'_>, arrival_mono_ns: u64) -> (
                 return None;
             }
             let ns = u128::from(ticks) * u128::from(tb.numer) / u128::from(tb.denom);
-            Some(u64::try_from(ns).unwrap_or(u64::MAX))
+            let ns = u64::try_from(ns).unwrap_or(u64::MAX);
+            // Continuous time counts sleep; the recording clock (uptime) doesn't.
+            ns.checked_sub(clocks.continuous_offset_ns)
         }),
     };
     match mapped {
@@ -375,7 +381,7 @@ mod tests {
     }
 
     fn clocks<'a>(map: &'a ClockMap, g: &'a GuestClock) -> Clocks<'a> {
-        Clocks { wall: map, guest: g, timebase: Some(Timebase { numer: 125, denom: 3 }) }
+        Clocks { wall: map, guest: g, timebase: Some(Timebase { numer: 125, denom: 3 }), continuous_offset_ns: 0 }
     }
 
     #[test]
@@ -520,6 +526,25 @@ mod tests {
     }
 
     #[test]
+    fn a_host_that_slept_maps_continuous_ticks_onto_uptime() {
+        let map = ClockMap::new(Snapshot { mono_ns: 5000 * S, unix_ns: 1_795_000_000 * S });
+        let g = guest();
+        let slept = 71_642 * S;
+        let c = Clocks { continuous_offset_ns: slept, ..clocks(&map, &g) };
+        let base = parse_logcat("  1.0   1   2 I t: m", LogcatFormat::Monotonic).unwrap();
+        // 125/3 ns per tick; a stamp is uptime plus the sleep, in ticks.
+        let ticks = |ns: u64| u64::try_from(u128::from(ns) * 3 / 125).unwrap();
+        let ios = LogLine { stamp: Stamp::HostTicks(ticks(5000 * S + slept)), source: Source::Unified, ..base.clone() };
+        assert_eq!(map_stamp(&ios, &c, 5000 * S), (5000 * S, None));
+        // Without the offset the same line is 71,642 s off: stamped on arrival, with a warning.
+        let awake = clocks(&map, &g);
+        assert_eq!(map_stamp(&ios, &awake, 5000 * S), (5000 * S, Some(CLOCK_SKEW_UNIFIED)));
+        // A stamp from before the last sleep can't map: stamped on arrival.
+        let early = LogLine { stamp: Stamp::HostTicks(ticks(slept / 2)), ..ios };
+        assert_eq!(map_stamp(&early, &c, 5000 * S), (5000 * S, Some(CLOCK_UNMAPPED_UNIFIED)));
+    }
+
+    #[test]
     fn skew_beyond_two_seconds_stamps_on_arrival() {
         let map = ClockMap::new(Snapshot { mono_ns: 5000 * S, unix_ns: 1_795_000_000 * S });
         let g = guest();
@@ -535,7 +560,7 @@ mod tests {
     fn no_mapping_stamps_on_arrival() {
         let map = ClockMap::default();
         let g = GuestClock::default();
-        let c = Clocks { wall: &map, guest: &g, timebase: None };
+        let c = Clocks { wall: &map, guest: &g, timebase: None, continuous_offset_ns: 0 };
         let l = parse_logcat("  1.0   1   2 I t: m", LogcatFormat::Monotonic).unwrap();
         assert_eq!(map_stamp(&l, &c, 7), (7, Some(CLOCK_UNMAPPED_LOGCAT)));
         let u = parse_unified_ndjson(NDJSON).unwrap();

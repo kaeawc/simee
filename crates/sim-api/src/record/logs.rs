@@ -74,6 +74,8 @@ pub(super) struct Tap {
     pub name: String,
     pub clock: String,
     timebase: Option<Timebase>,
+    /// The host's sleep since boot, read once when the tap started.
+    continuous_offset_ns: u64,
     staging: Arc<Mutex<Staging>>,
     /// Set by the reader when its source ended.
     done: Arc<(Mutex<bool>, Condvar)>,
@@ -104,7 +106,16 @@ impl Tap {
                 flag.1.notify_all();
             })
             .map_err(|e| format!("logs: {name}: {e}"))?;
-        Ok(Tap { name, clock, timebase, staging, done, reader: Some(reader), stop: Some(stop) })
+        Ok(Tap {
+            name,
+            clock,
+            timebase,
+            continuous_offset_ns: sim_hostclock::continuous_offset_ns(),
+            staging,
+            done,
+            reader: Some(reader),
+            stop: Some(stop),
+        })
     }
 
     /// Appends what is staged to `sink`, in time order, on the recording clock (`origin_mono_ns`
@@ -118,7 +129,7 @@ impl Tap {
         guest: &sim_core::clock::GuestClock,
     ) -> Drained {
         let staged = locked(&self.staging).drain();
-        let clocks = Clocks { wall, guest, timebase: self.timebase };
+        let clocks = Clocks { wall, guest, timebase: self.timebase, continuous_offset_ns: self.continuous_offset_ns };
         let mut out = Drained::default();
         let mut warn = |w: &str| {
             if !out.warnings.iter().any(|seen| seen == w) {
