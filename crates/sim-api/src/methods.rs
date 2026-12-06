@@ -1370,6 +1370,29 @@ pub const METHODS: &[(&str, &str, &str)] = &[
          true with a cursor ends its feed now)",
     ),
     (
+        "observe",
+        "device; iOS: set?",
+        "Every window on every display with its accessibility tree, in one read by the device's resident reader: an observe \
+         frame of wire format v1 (docs/observe.md: {wire, frame, platform, device, epoch, seq, captured_ns, device_uptime_ms, \
+         source, read_ms, displays, focus, windows}). Android: simee's UiAutomation server (app_process, no APK), started by the \
+         first observe or watch and left running until sim_android::ui's ui_stop or a reboot ends it (no API method stops it \
+         yet); while it runs it holds the device's one UiAutomation connection. iOS: not yet (#2118). \
+         No fallback: an error starts with its code, busy (another UiAutomation client holds the connection), not_booted, \
+         not_built (the reader's dex can't be built), unsupported or extract",
+    ),
+    (
+        "watch",
+        "device, cursor?, wait_ms?, stop?; iOS: set?",
+        "The device's UI as a feed, a long poll like prefs_watch: without a cursor it starts (or joins) the device's feed in \
+         this process and answers {cursor, frames: [an observe frame]}; with the cursor, the diff frames since (docs/observe.md \
+         \"Diffs\"), oldest first, each based on the one before, waiting up to wait_ms (at most 60000) for one, and the next \
+         cursor (reset: true with a whole observe frame when the cursor's diffs are gone: replace what you hold; ended: the \
+         feed ended, with error saying why when the reader failed, or nobody read it for 5 minutes, answered to its cursor \
+         from then on; a call without a cursor starts anew; stop: true with a cursor ends it now and answers stopped: true \
+         and ended: true, or stopped: false with a note when the cursor's feed had already ended or isn't one this process \
+         runs). Errors as observe's",
+    ),
+    (
         "db_list",
         "device, bundle_id; iOS: set?",
         "An app's SQLite databases (Room, Core Data, GRDB, raw SQLite): {path, name, container, bytes, wal_bytes}, path as the file \
@@ -1917,6 +1940,7 @@ pub struct Session {
     pub(crate) ios: crate::ios::Session,
     pub(crate) android: crate::android::Session,
     pub(crate) prefs: crate::prefs::Session,
+    pub(crate) observe: crate::observe::Session,
     pub(crate) camera: crate::camera::Session,
     /// A host state admission judges by instead of this host's (and the seed costs).
     #[cfg(test)]
@@ -1944,7 +1968,11 @@ pub struct Session {
 impl Session {
     /// A session whose Android backend uses this SDK and AVD home instead of the environment's.
     pub fn with_android(android: sim_android::Android) -> Session {
-        Session { android: crate::android::Session::with(android), ..Session::default() }
+        Session {
+            observe: crate::observe::Session::with_android(android.clone()),
+            android: crate::android::Session::with(android),
+            ..Session::default()
+        }
     }
 
     /// This session with the host's cameras replaced by these, (id, name, virtual) each, and the
@@ -2122,6 +2150,10 @@ const ALL_PLATFORMS: &[&str] = &[
     "prefs_delete",
     "prefs_batch",
     "prefs_watch",
+    // The UI reader's observe and watch (#2121): Android's UiAutomation server; iOS answers
+    // `unsupported` until its reader (#2118) lands.
+    "observe",
+    "watch",
     // App databases (#185): the host's sqlite3 on iOS, the guest's through run-as on Android (`db.rs`).
     "db_list",
     "db_tables",
@@ -3843,6 +3875,12 @@ fn dispatch_method(s: &mut Session, method: &str, p: &Value) -> Result<Value, St
                         .map_err(|e| crate::params::bundle_id_hint(e, &p))
                 }
             }
+        }
+        // The device's resident UI reader (#2121); the feed `watch` polls outlives the call.
+        m if crate::observe::is_method(m) => {
+            let (platform, udid) = resolve(s, p)?;
+            ios_device_exists(s, platform, str_param(p, "device").unwrap_or("booted"))?;
+            crate::observe::call(s.observe.reader(platform), platform, &udid, m, p)
         }
         m if METHODS.iter().any(|(name, ..)| *name == m) => {
             let (platform, udid) = resolve(s, p)?;
@@ -6427,6 +6465,11 @@ pub(crate) mod tests {
     /// Methods the Android dispatcher serves that this test must not run, and why.
     const NOT_RUN_ON_ANDROID: &[(&str, &str)] = &[
         ("erase", "refuses a running device, and reads no parameters"),
+        (
+            "observe",
+            "takes only `device` and starts the device's UI reader, which the shared fake adb can't run: observe/tests.rs runs it on a fake reader",
+        ),
+        ("watch", "every parameter is optional and it starts the device's UI reader: observe/tests.rs runs it on a fake reader"),
         (
             "accessibility",
             "every parameter is optional, so it would read the fake adb's host sh: android_settings.rs runs it on a fake guest",

@@ -288,8 +288,8 @@ Sending a window whole in `added` instead of as ops in `changed` is always allow
 A receiver holds a frame: its epoch and seq, `displays`, `focus`, the window order, and per window its
 own fields, its root key and its nodes by key, each with its fields and `child_keys`. It applies a diff
 to a copy and keeps the copy only if every step passes. Any failed step refuses the whole diff: the
-receiver keeps what it had and starts again from a fresh observe frame (`observe`, or `watch` without
-a cursor).
+receiver keeps what it had and starts again from a fresh observe frame: `watch` without a cursor (not
+`observe`, which does its own read, so its `seq` isn't the feed's).
 
 1. The diff's `epoch` must be the frame's epoch and its `base_seq` the frame's `seq`.
 2. The lists must not conflict: no id twice in `removed`, `added` or `changed`, and no id in more than
@@ -316,7 +316,9 @@ Applying a diff to its base gives exactly the target frame.
 
 ## Watching
 
-`watch` mirrors `prefs_watch`'s answer, `{cursor, frames, reset?, ended?}`:
+`watch {device, cursor?, wait_ms?, stop?}` mirrors `prefs_watch`'s answer, `{cursor, frames, reset?,
+ended?, error?}`. The feed lives in the process that serves the call (`simee serve`, `simee mcp`, or
+one CLI command), one per device, shared by every caller:
 
 - Without a cursor, it starts the device's feed (or joins it) and answers `{cursor, frames: [one
   observe frame]}`: the base to apply what follows to.
@@ -327,7 +329,21 @@ Applying a diff to its base gives exactly the target frame.
 - A cursor the feed no longer holds (the feed restarted, the reader restarted under a new epoch, or
   the diffs after it were dropped) answers `reset: true` and `frames: [one observe frame]`: the
   receiver replaces what it had with it.
-- `ended: true`: the feed has ended (the device stopped); a call without a cursor starts a new one.
+- `ended: true`: the feed has ended: the reader failed (`error` says why, with its
+  [code](#errors)), a `stop` ended it, or nobody read it for 5 minutes. A caller that comes back
+  with the ended feed's cursor reads `ended: true` too (the process remembers its last 1024 ended
+  feeds), not a reset. A call without a cursor starts a new one.
+- `stop: true` with the feed's cursor ends the feed at once and lets go of its reader connection,
+  and answers `stopped: true` and `ended: true`. A cursor whose feed had already ended, or that
+  names no feed this process runs (another process's, or garbage), stops nothing: `stopped: false`
+  and a `note` saying which. On iOS `stop` answers `unsupported`, as `watch` does.
+  The feed keeps at most 16 MiB of diffs for callers that are behind; one behind what it dropped is
+  reset.
+
+Ending a feed closes its connection to the reader; on Android the UiAutomation server itself keeps
+running, and holding the device's one UiAutomation connection, until it is stopped
+(`sim_android::ui`'s `ui_stop`), so `uiautomator dump` and instrumentation tests can't connect
+meanwhile.
 
 A cursor is opaque: a client passes it back and never reads it. A client tells the two kinds of frame
 apart by `frame`.
@@ -568,9 +584,10 @@ Where the code and this spec still differ, or the spec leaves a choice open.
    sent without its children): the Rust receiver parses with serde_json's nesting limit of 128,
    which a tree about 60 levels deep reaches. A deeper WebView or Compose tree is truncated, not
    refused, until a parser without that limit lands.
-5. The cursor `watch {device, cursor, wait_ms}` isn't there: the reader pushes on a socket, and
-   `sim_android::ui::Watch::next` gives the next diff or a reset. The API layer (#2121) owns the
-   cursor and the [error codes](#errors) other than `busy` and `extract`.
+5. The reader pushes on a socket and the API layer (`crates/sim-api/src/observe.rs`, #2121) turns
+   that into the cursor feed and the [error codes](#errors). A `busy` is told apart by the reader's
+   message text, not a code it sends: the client reports the server's start failure as text.
+   There is no API method to stop the Android server and give UiAutomation back yet (#2173).
 6. iOS: nothing yet (#2117, #2118); `source: "axserver"`, `native.traits` and the iOS key rule are
    unimplemented.
 7. The reader has five ops (`observe`, `watch`, `unwatch`, `ping`, `release`); `act` and

@@ -71,7 +71,7 @@ fn param_type(method: &str, name: &str) -> Option<Ty> {
         // prefs_*
         "store" | "cursor" => Str,
         "wait_ms" => Int,
-        "stop" if method == "prefs_watch" => Bool,
+        "stop" if method == "prefs_watch" || method == "watch" => Bool,
         "ops" => Objects,
         // db_* (#185); their `limit` is mem_*'s, below.
         "sql" => Str,

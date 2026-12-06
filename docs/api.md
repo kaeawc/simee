@@ -388,6 +388,8 @@ An iPhone in `devices` also lists its `displays`: `main` and `carplay` (the phon
 | `prefs_delete` | Android, iOS | device, bundle_id, store, key; iOS: set? | Remove one key; visible and app as prefs_write's |
 | `prefs_batch` | Android, iOS | device, bundle_id, store, ops([{key, type, value} \| {key, delete: true}]); iOS: set? | Set and remove several keys of one store, all or nothing: every op is checked first (each key once), then the store is written once or not at all |
 | `prefs_watch` | Android, iOS | device, bundle_id, store?, cursor?, wait_ms?, stop?; iOS: set? | Changes to an app's preference stores (or one), as `logs` stream does: the first call starts a feed in this process and returns a cursor; a call with it returns the changes since, {store, key, old, new, at}, oldest first, waiting up to wait_ms (at most 60000) for one, and the next cursor (reset: the feed restarted, re-read; missed: changes dropped unread past its 16 MiB; ended: the device stopped or nobody read it for 5 minutes, and a call without a cursor starts anew; stop: true with a cursor ends its feed now) |
+| `observe` | Android, iOS | device; iOS: set? | Every window on every display with its accessibility tree, in one read by the device's resident reader: an observe frame of wire format v1 (docs/observe.md: {wire, frame, platform, device, epoch, seq, captured_ns, device_uptime_ms, source, read_ms, displays, focus, windows}). Android: simee's UiAutomation server (app_process, no APK), started by the first observe or watch and left running until sim_android::ui's ui_stop or a reboot ends it (no API method stops it yet); while it runs it holds the device's one UiAutomation connection. iOS: not yet (#2118). No fallback: an error starts with its code, busy (another UiAutomation client holds the connection), not_booted, not_built (the reader's dex can't be built), unsupported or extract |
+| `watch` | Android, iOS | device, cursor?, wait_ms?, stop?; iOS: set? | The device's UI as a feed, a long poll like prefs_watch: without a cursor it starts (or joins) the device's feed in this process and answers {cursor, frames: [an observe frame]}; with the cursor, the diff frames since (docs/observe.md "Diffs"), oldest first, each based on the one before, waiting up to wait_ms (at most 60000) for one, and the next cursor (reset: true with a whole observe frame when the cursor's diffs are gone: replace what you hold; ended: the feed ended, with error saying why when the reader failed, or nobody read it for 5 minutes, answered to its cursor from then on; a call without a cursor starts anew; stop: true with a cursor ends it now and answers stopped: true and ended: true, or stopped: false with a note when the cursor's feed had already ended or isn't one this process runs). Errors as observe's |
 | `db_list` | Android, iOS | device, bundle_id; iOS: set? | An app's SQLite databases (Room, Core Data, GRDB, raw SQLite): {path, name, container, bytes, wal_bytes}, path as the file methods take it. iOS: the app's data container and its app groups', on the host; Android: its data directory, through run-as (a debuggable build) |
 | `db_tables` | Android, iOS | device, bundle_id, path, snapshot?; iOS: set? | A database's tables and views with their columns, {name, type, sql, columns: [{name, type, not_null, default, pk}]}, read as db_query reads |
 | `db_query` | Android, iOS | device, bundle_id, path, sql, params?, limit?(1-10000), snapshot?, if_changed?; iOS: set? | Read with the platform's own `sqlite3 -json` (the host's on iOS, the guest's as the app on Android): read-only, at most limit rows (500 unless asked), {columns, rows, row_count, truncated, token}. params binds ?1 or :name ({"1": v}, {"name": v}; a blob as {base64}). Reads the live database through SQLite's own locking (WAL included); snapshot: true reads a consistent copy of the database and its WAL instead. token is the database's and its WAL's size, inode and time and the WAL index's header, read before the query; if_changed: <token> (sent with the same path and sql) answers {unchanged: true, token} from those alone while they are the same, so a poller re-reads only after the app commits |
@@ -2667,6 +2669,39 @@ does too when the call fails), and its tool description and the `help` table say
 | --- | --- | --- |
 | `defaults_read` | `prefs_read` | #177 |
 | `defaults_write` | `prefs_write` | #177 |
+
+## Observe and watch (`observe`, `watch`)
+
+The whole UI of a device, every window on every display with its accessibility tree, from a reader
+resident on the device (`crates/sim-api/src/observe.rs`). The frames are the observe/watch wire
+format v1: [observe.md](observe.md) is the contract (the envelope, nodes, keys, hashes, diffs and how
+a receiver applies them). Android's reader is simee's UiAutomation server, run with `app_process`
+and no APK (`sim_android::ui`); iOS answers `unsupported` until its reader lands (#2118).
+
+```text
+→ {"method": "watch", "params": {"device": "pixel"}}
+← {"cursor": "81729:0", "frames": [{"wire": 1, "frame": "observe", "seq": 41, ...}]}
+→ {"method": "watch", "params": {"device": "pixel", "cursor": "81729:0", "wait_ms": 30000}}
+← {"cursor": "81729:1", "frames": [{"wire": 1, "frame": "diff", "seq": 42, "base_seq": 41, ...}]}
+```
+
+- `observe {device}` reads once. A watcher that refused a diff starts again with `watch` without a
+  cursor, not with `observe` (its `seq` isn't the feed's).
+- `watch` is a long poll on one feed per device in the serving process, like `prefs_watch`:
+  `reset: true` comes with a whole observe frame to replace what the caller holds, `ended: true`
+  with `error` when the reader failed, and `stop: true` with the cursor ends the feed. A feed nobody
+  reads for 5 minutes ends on its own; a caller that comes back with its cursor reads `ended: true`,
+  not a reset. `stop` answers `stopped: true` (and `ended: true`) when it ended the feed, and
+  `stopped: false` with a `note` when the cursor's feed had already ended or isn't one this process
+  runs. A plain `watch` is read-only; `watch {stop: true}` is a set, as `logs {stop_stream: true}`
+  is, since it ends the feed every caller in the process shares.
+- On Android the first `observe` or `watch` starts simee's UiAutomation server, which then keeps
+  running, holding the device's one UiAutomation connection, until `sim_android::ui`'s `ui_stop`
+  or a reboot ends it: no API method stops it yet ([observe.md "Gaps in the first cut"](observe.md#gaps-in-the-first-cut) 5).
+- No fallbacks: an error's message starts with its code, `busy`, `not_booted`, `not_built`,
+  `unsupported` or `extract` ([observe.md "Errors"](observe.md#errors)).
+- The CLI prints JSON lines: `simee observe <device>` one observe frame, `simee watch <device>` the
+  frame and then each diff (or reset frame) as it comes, until the feed ends or Ctrl+C.
 
 ## Accessibility tree (`a11y_tree`, `a11y_element`)
 

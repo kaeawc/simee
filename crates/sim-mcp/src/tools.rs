@@ -47,6 +47,10 @@ pub const LONG_RUNNING: &[&str] = &[
     "add_media",
     "settle",
     "wait_idle",
+    // A long poll of up to 60 s (wait_ms); a feed's first call may start the device's UI reader (#2121).
+    "watch",
+    // The first call on a device builds the UI reader (javac and d8, seconds) and starts it (up to 20 s).
+    "observe",
     // Up to 50 starts, each a few seconds (a cold start of a heavy app, or Back/Home and a 0.7 s settle on Android) (#166).
     "startup_time",
     "erase",

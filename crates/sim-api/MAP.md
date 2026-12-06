@@ -7,6 +7,7 @@ the JSON-lines unix socket API:
 - `app_export` and `app_import` (`app_bundle.rs`: both platforms' API halves; iOS's host side in `ios.rs`)
 - `METHODS` table and dispatcher (`methods.rs`)
 - parameter parsing (`params.rs`)
+- `observe.rs` (`observe` and `watch`, #2121: the device's UI reader, Android's UiAutomation server through `sim_android::ui`, iOS `unsupported` until #2118; one cursor feed per device in the serving process, as `prefs_watch` keeps one; the wire format's error codes; `observe/tests.rs` drives it with a fake reader)
 - `record/` (`record_*`, `recordings`, `recording`, `recording_events`, `recording_frame` and `recording_delete`, #1040, #1050: `mod.rs` the process's take registry, leases and the methods, and the routing of the owner's methods
   - `owner.rs` the device's recorder owner, #1064 (`owner.lock`, `owner.json`, `owner.sock`, who owns a device, the owner cache);
   - `feed.rs` `record_feed`'s sending queue;

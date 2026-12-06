@@ -729,6 +729,12 @@ pub const OUTPUTS: &[(&str, &str)] = &[
         "{cursor: string, events: [{store: string, key: string, old: object|null, new: object|null, at: string}], ended?: boolean,
             reset?: boolean, missed?: number}",
     ),
+    (
+        "observe",
+        "{wire: number, frame: string, platform: string, device: string, epoch: string, seq: number, captured_ns: number,
+            device_uptime_ms: number, source: string, read_ms: number, displays: [object], focus: object|null, windows: [object]}",
+    ),
+    ("watch", "{cursor: string|null, frames: [object], reset?: boolean, ended?: boolean, error?: string}"),
     ("db_list", "[{path: string, name: string, container: string, bytes: number, wal_bytes: number|null}]"),
     (
         "db_tables",

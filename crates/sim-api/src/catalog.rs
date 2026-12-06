@@ -52,6 +52,9 @@ pub fn effect(method: &str) -> Option<Effect> {
     use Effect::*;
     Some(match method {
         "prefs_stores" | "prefs_read" | "prefs_watch" => Read,
+        // The UI reader (#2121): reads the screen; starting the reader takes the device's one
+        // UiAutomation connection, which another client then can't have until it is released.
+        "observe" | "watch" => Read,
         "prefs_write" | "prefs_delete" | "prefs_batch" => Destroy,
         // An app's SQLite databases (#185): listing, the schema and a query read (read-only, a
         // query on `-readonly` and `query_only`); `db_exec` writes the app's live data, as `prefs_write` does.
@@ -290,6 +293,11 @@ pub fn call_effect(method: &str, params: &serde_json::Value) -> Option<Effect> {
     if method == "logs" && params.get("stop_stream").and_then(serde_json::Value::as_bool).unwrap_or(false) {
         return Some(Effect::Set);
     }
+    // `watch` reads; `stop: true` ends the device's feed, which every caller in the process shares
+    // (their next poll starts a new one and is reset), as `logs {stop_stream: true}` does.
+    if method == "watch" && params.get("stop").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return Some(Effect::Set);
+    }
     // A cleanup is a dry run unless it says otherwise: it plans and reads.
     if method == "tooling_cleanup" && !crate::tooling::cleanup::executes(params) {
         return Some(Effect::Read);
@@ -409,7 +417,7 @@ pub fn group(method: &str) -> Option<Group> {
         // Pairing is creating and booting devices together (docs/design/device-links.md).
         "link" | "unlink" | "links" | "link_status" => Lifecycle,
         "screen" | "safe_area" | "screenshot" | "thumbnail" | "wait_idle" | "frames" | "frame_stats" | "contrast_check" | "logs"
-        | "ui_updates" | "a11y_tree" | "a11y_element" | "method_trace" | "profile_vm" => Observe,
+        | "ui_updates" | "a11y_tree" | "a11y_element" | "method_trace" | "observe" | "watch" | "profile_vm" => Observe,
         "tap" | "swipe" | "scroll" | "touch" | "button" | "type" | "key" | "select" | "rotate" | "fold" | "xr" | "touchpad" | "stylus"
         | "rotary" | "watch_gesture" | "remote_swipe" | "pointer" | "vision" | "biometric" | "sensor" | "shake" | "motion_trace"
         | "repair_input" => Input,
@@ -531,6 +539,18 @@ mod tests {
         assert_eq!(call_effect("logs", &json!({"device": "d", "stop_stream": false})), Some(Effect::Read));
         assert_eq!(call_effect("logs", &json!({"device": "d", "stop_stream": null})), Some(Effect::Read));
         assert_eq!(call_effect("logs", &json!({"device": "d", "stop_stream": true})), Some(Effect::Set));
+    }
+
+    /// `observe` and `watch` read, until `watch {stop: true}` ends the device's shared feed.
+    #[test]
+    fn watch_with_stop_sets() {
+        use serde_json::json;
+        assert_eq!(call_effect("observe", &json!({"device": "d"})), Some(Effect::Read));
+        assert_eq!(call_effect("observe", &json!({"device": "d", "stop": true})), Some(Effect::Read));
+        assert_eq!(call_effect("watch", &json!({"device": "d"})), Some(Effect::Read));
+        assert_eq!(call_effect("watch", &json!({"device": "d", "cursor": "1:0", "stop": false})), Some(Effect::Read));
+        assert_eq!(call_effect("watch", &json!({"device": "d", "cursor": "1:0", "stop": null})), Some(Effect::Read));
+        assert_eq!(call_effect("watch", &json!({"device": "d", "cursor": "1:0", "stop": true})), Some(Effect::Set));
     }
 
     /// `ui_updates` reads, until `relaunch: true` lets it terminate and launch the app (#738): then

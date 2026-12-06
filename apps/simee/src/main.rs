@@ -13,6 +13,7 @@ mod desktop_cli;
 mod doctor;
 mod mcp_install;
 mod mcp_safety;
+mod observe_cli;
 mod perf_cli;
 mod prefs_cli;
 mod record_cli;
@@ -1003,6 +1004,12 @@ enum Cmd {
     /// `--write key=value:type` and `--delete key` change a store; `--follow` prints each change
     /// as the app makes it
     Prefs(prefs_cli::PrefsArgs),
+    /// Every window on every display with its accessibility tree, in one read: an observe frame of
+    /// wire format v1 (docs/observe.md) as one JSON line. Android only for now (iOS: #2118)
+    Observe(observe_cli::ObserveArgs),
+    /// The device's UI as it changes: the observe frame, then each diff as a JSON line, until the
+    /// feed ends, `--count` frames, or Ctrl+C (docs/observe.md "Watching")
+    Watch(observe_cli::WatchArgs),
     /// Free disk by a rule (`--unused 14d`, `--orphaned`, `--broken`, `--created-by lane`) or by
     /// name. Plans by default and deletes nothing; `--run` shows the plan, asks once and deletes
     /// what it selected. Running, kept and linked devices and anything in use are never selected
@@ -2434,6 +2441,8 @@ fn run(command: Cmd, transport: &mut Transport, out: &mut dyn Write, err: &mut d
         Cmd::Reclaim(a) => storage_cli::reclaim(a, &mut call, out, &mut std::io::stderr(), &mut ask_a_person)?,
         Cmd::StorageMark(a) => storage_cli::mark(a, &mut call, out)?,
         Cmd::Prefs(a) => prefs_cli::run(a, &mut call, out, err)?,
+        Cmd::Observe(a) => observe_cli::observe(a, &mut call, out)?,
+        Cmd::Watch(a) => observe_cli::watch(a, &mut call, out, err)?,
         Cmd::Stream { command } => {
             let mut api = ServerOnly(transport);
             let mut stop = stream_cli::enter_to_stop();
