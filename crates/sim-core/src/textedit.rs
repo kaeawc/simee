@@ -115,6 +115,18 @@ fn tap(out: &mut Vec<KeyEvent>, usage: u32) {
 /// person types far slower than this.
 pub const ANDROID_KEY_GAP: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// The pause on each side of a paste `type` makes on an Android guest (#1120): after the guest
+/// has taken the text, before pressing Paste, and after Paste when more of the text follows.
+/// Neither step tells the host when the guest caught up. The clipboard agent reads the text and
+/// sets the guest's clip a moment after emu reports it `delivered` (about 10 ms after it on API
+/// 36, measured with a clip listener in a test app), so a Paste pressed at once can paste the clip
+/// before it. And `input keyevent` returns once the app handled Paste, while the input method
+/// learns of the change later: an Enter right after it reached Gboard before that, and in a field
+/// that autocorrects (Contacts' Notes, `inputType` 0x2c001) Gboard dropped the Enter or replaced
+/// the pasted word. Measured on API 36, 2026-12-06, `olé\nnaïve` in `auto` mode there: with no
+/// pause 0 of 8 runs came out right (`\nnaïve`, `olénaïve`), with 20 ms 8 of 8, with 50 ms 8 of 8.
+pub const ANDROID_PASTE_SETTLE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Android's KEYCODE_PASTE.
 const KEYCODE_PASTE: u16 = 279;
 

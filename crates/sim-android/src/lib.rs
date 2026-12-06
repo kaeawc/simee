@@ -1929,8 +1929,9 @@ impl Device {
     ///
     /// `delivered` means the transport wrote the text into the guest's receive buffers; the agent
     /// reads it a moment later and puts it on the guest clipboard, which the host can't see (the
-    /// guest doesn't echo a clip the host set). Starting adb takes longer than that. Pasting needs
-    /// simee's emu, adb, and a focused field that takes a paste.
+    /// guest doesn't echo a clip the host set), so Paste waits [`textedit::ANDROID_PASTE_SETTLE`]
+    /// first; the input method learns of a paste after it returns, so the next part of the text
+    /// waits as long again. Pasting needs simee's emu, adb, and a focused field that takes a paste.
     pub fn type_text(&self, android: &Android, text: &str, restore_clipboard: bool, settle: Duration) -> Result<bool, String> {
         self.type_text_as(android, text, TypeMode::Auto, restore_clipboard, settle)
     }
@@ -2075,7 +2076,17 @@ impl Device {
                     self.console(&[format!("clipboard set-hex {hex}")])
                         .map_err(|e| self.clipboard_error(e))
                         .and_then(|_| self.await_delivery(wait))
-                        .and_then(|()| adb.shell(&textedit::android_paste_command(), adb.deadlines.query).map(drop))
+                        .and_then(|()| {
+                            // The guest sets its clip, and then its input method sees the paste,
+                            // only a moment after each step returns (#1120).
+                            sleep(textedit::ANDROID_PASTE_SETTLE);
+                            adb.shell(&textedit::android_paste_command(), adb.deadlines.query).map(drop)
+                        })
+                        .map(|()| {
+                            if done + 1 < runs.len() {
+                                sleep(textedit::ANDROID_PASTE_SETTLE);
+                            }
+                        })
                 }
             };
             if let Err(e) = step {
@@ -3230,6 +3241,29 @@ mod tests {
                 "clipboard status",
                 "shell input keyevent 279",
             ]
+        );
+    }
+
+    /// The guest catches up on each side of a paste (#1120): Paste waits for the guest to set its
+    /// clip, and Enter after a paste waits for the input method to see it. Without the pauses
+    /// Enter went out within milliseconds of the clip's delivery, and on API 36 an autocorrecting
+    /// field lost the Enter or the pasted word.
+    #[test]
+    fn a_key_after_a_paste_waits_for_the_guest_to_catch_up() {
+        let f = fixture("paste-settle");
+        f.android.create("fold", "system-images;android-36;google_apis;arm64-v8a", Some(FormFactor::Foldable)).expect("fold");
+        let _adb = crate::testing::fake_adb(&f.android);
+        let fake = fake_emulator(&f.android, "fold");
+        let d = f.android.device("booted").expect("the running device is `booted`");
+        assert_eq!(d.type_text(&f.android, "ol\u{e9}\nna\u{ef}ve", false, Duration::ZERO), Ok(false));
+        let at = fake.console_at.lock().expect("at").clone();
+        let when = |what: &str| at.iter().find(|(_, l)| l == what).map(|(t, _)| *t).unwrap_or_else(|| panic!("no {what:?} in {at:?}"));
+        let delivered = when("clipboard status");
+        let enter = when("event send EV_KEY:28:1 EV_KEY:28:0");
+        assert!(
+            enter.duration_since(delivered) >= 2 * textedit::ANDROID_PASTE_SETTLE,
+            "Enter {:?} after the first clip was delivered: a pause before Paste and one after",
+            enter.duration_since(delivered)
         );
     }
 

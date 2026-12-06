@@ -45,6 +45,8 @@ pub struct FakeEmulator {
     /// before it is answered: pointed at [`FakeAdb`]'s `adb.log`, one file holds the console and
     /// adb calls in the order the client made them.
     pub trail: Arc<Mutex<Option<std::path::PathBuf>>>,
+    /// Every console command with when it arrived, for tests of the pauses between them.
+    pub console_at: Arc<Mutex<Vec<(std::time::Instant, String)>>>,
     /// [`fake_exiting_emulator`]'s process, ended when the fake goes if `kill` didn't end it.
     _stand_in: StandIn,
 }
@@ -190,6 +192,8 @@ fn fake_with(android: &Android, avd: &str, stock: bool, no_loss: bool, exits: bo
     let log = console.clone();
     let trail: Arc<Mutex<Option<std::path::PathBuf>>> = Arc::default();
     let served_trail = trail.clone();
+    let console_at: Arc<Mutex<Vec<(std::time::Instant, String)>>> = Arc::default();
+    let served_at = console_at.clone();
     let served_exiting = exiting.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -200,6 +204,7 @@ fn fake_with(android: &Android, avd: &str, stock: bool, no_loss: bool, exits: bo
             let (clipboard, clipboard_status) = (clipboard.clone(), served_status.clone());
             let (fails_after, sets) = (served_fails_after.clone(), clipboard_sets.clone());
             let (capture, exiting, trail) = (capture.clone(), served_exiting.clone(), served_trail.clone());
+            let at = served_at.clone();
             std::thread::spawn(move || {
                 let mut out = stream.try_clone().expect("clone");
                 let _ = out.write_all(b"Android Console: type 'help' for a list of commands\r\nOK\r\n");
@@ -349,6 +354,7 @@ fn fake_with(android: &Android, avd: &str, stock: bool, no_loss: bool, exits: bo
                         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).expect("trail");
                         writeln!(f, "console {line}").expect("trail line");
                     }
+                    at.lock().expect("at").push((std::time::Instant::now(), line.clone()));
                     log.lock().expect("log").push(line);
                     let _ = out.write_all(format!("{reply}\r\n").as_bytes());
                 }
@@ -406,6 +412,7 @@ fn fake_with(android: &Android, avd: &str, stock: bool, no_loss: bool, exits: bo
         clipboard_status,
         clipboard_fails_after,
         trail,
+        console_at,
         _stand_in: StandIn(exiting),
     }
 }
