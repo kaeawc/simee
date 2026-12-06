@@ -11,7 +11,12 @@
 // Frames, both ways: a 4-byte big-endian length, then that many bytes of UTF-8 JSON. Requests:
 //   {"op":"ping"}                                  -> {"t":"pong"}
 //   {"op":"observe","springboard":<pid>,"wait_ms":<n>} -> {"t":"observe", ...} (below)
-// Anything else answers {"t":"error","code":"bad_request","message":...}.
+//   {"op":"settle","springboard":<pid>,"wait_ms":<n>}  -> {"t":"settle", ...} (Watching, below)
+//   {"op":"watch"} -> {"t":"watching","automation":bool,"enabled_app_accessibility":bool}, then
+//                     {"t":"trigger","n":<notification>,"pid":<pid>,"event":<4002's event>,"ms":<n>}
+//                     frames until the client closes the connection (Watching, below)
+// Anything else answers {"t":"error","code":"bad_request","message":...}. Each connection is
+// served on its own thread; requests run one at a time.
 //
 // An observation reads one tree per process (one call each; pid 0, the system-wide element, gives
 // nothing): SpringBoard (its pid comes from the host, which knows the device's process tree), then
@@ -28,13 +33,32 @@
 // kAXErrorServerNotFound (-25215), and for a few seconds after with -25218, so a read is retried until
 // `wait_ms` has passed. An answer's "enabled_app_accessibility" says whether that read turned it on.
 // When the helper turned it on, it turns it back off when it exits (stdin's EOF, or the listener
-// closing), so the device is left as it was found; a device that had it on keeps it on. It creates
-// no AXObserver: a process that does resets the switches when it exits, whoever set them.
+// closing), so the device is left as it was found; a device that had it on keeps it on, unless it
+// was watched (below).
 //
 // The deadline is shared: processes are read in order, each retried until `wait_ms` from the
 // request has passed, so a SpringBoard that takes all of it leaves each later app one attempt (its
 // error says so). The servers load at the same time once the switch is on, so splitting the wait
 // would cut SpringBoard's in the window it needs most.
+//
+// Watching (#2119; sim_core::a11y::watch). The first `watch` or `settle` creates one pid-0
+// AXObserver on the system-wide element, run on its own thread's run loop, for the notifications in
+// NOTES (spike S2). Each becomes a trigger frame on every watching connection, except:
+//   - 1021 (an app resumed or suspended) only for an app that is on screen or was at the last 1021
+//     (or when the set on screen changed): background processes send several a second for about a
+//     minute after boot;
+//   - a 4002 whose event is RunLoopIsIdle or AnimationsNonActive: an app's answer to the settle
+//     actions, counted for `settle`, never a trigger.
+// A process that created a pid-0 AXObserver turns ApplicationAccessibility and automation mode off
+// when it exits, whoever turned them on (spike S4): a watched device is left with both off.
+//
+// `settle` follows owner decision C on #2119: when automation mode is already on
+// (_AXSAutomationEnabled), it runs the run-loop-idle (0x7fa) and animations-done (0x7fb) actions
+// on each app on screen (SpringBoard when none is) and waits up to `wait_ms` for their 4002 answers,
+// which come only in automation mode; it answers
+//   {"t":"settle","automation":bool,"apps":n,"idle":n,"animations_done":n,"ms":n}
+// at once with automation false and nothing run when automation mode is off. It never turns
+// automation mode on: per settle it was unreliable, and it changes the tree.
 //
 // sim_core::a11y::ios_ax parses the answer:
 //   {"t":"observe","v":1,"ms":..,"enabled_app_accessibility":bool,
@@ -52,16 +76,26 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <sys/socket.h>
+#import <pthread.h>
 #import <sys/un.h>
 #import <unistd.h>
 
 typedef const void *AXUIElementRef;
+typedef const void *AXObserverRef;
+typedef void (*AXNoteCallback)(AXObserverRef, AXUIElementRef, int, CFTypeRef, void *);
 
 static AXUIElementRef (*CreateAppElement)(pid_t);
 static int (*PidOf)(AXUIElementRef, pid_t *);
 static int (*ValueGetValue)(CFTypeRef, int, void *);
 static Boolean (*AppAxEnabled)(void);
 static void (*SetAppAxEnabled)(Boolean);
+// Watching's: optional, so a runtime without one still observes (`watch` and `settle` refuse).
+static int (*ObserverCreate)(pid_t, AXNoteCallback, AXObserverRef *);
+static int (*ObserverAdd)(AXObserverRef, AXUIElementRef, int, void *);
+static CFRunLoopSourceRef (*ObserverSource)(AXObserverRef);
+static AXUIElementRef (*SystemWide)(void);
+static int (*PerformAction)(AXUIElementRef, int);
+static Boolean (*AutomationEnabled)(void);
 static id gFramework;
 static NSDictionary *gOptions;
 static const char *gSocketPath;
@@ -110,6 +144,12 @@ static NSString *load(void) {
     ValueGetValue = dlsym(RTLD_DEFAULT, "AXValueGetValue");
     AppAxEnabled = dlsym(RTLD_DEFAULT, "_AXSApplicationAccessibilityEnabled");
     SetAppAxEnabled = dlsym(RTLD_DEFAULT, "_AXSApplicationAccessibilitySetEnabled");
+    ObserverCreate = dlsym(RTLD_DEFAULT, "AXObserverCreate");
+    ObserverAdd = dlsym(RTLD_DEFAULT, "AXObserverAddNotification");
+    ObserverSource = dlsym(RTLD_DEFAULT, "AXObserverGetRunLoopSource");
+    SystemWide = dlsym(RTLD_DEFAULT, "AXUIElementCreateSystemWide");
+    PerformAction = dlsym(RTLD_DEFAULT, "AXUIElementPerformAction");
+    AutomationEnabled = dlsym(RTLD_DEFAULT, "_AXSAutomationEnabled");
     if (!CreateAppElement) return @"_AXUIElementCreateAppElementWithPid";
     if (!PidOf) return @"AXUIElementGetPid";
     if (!AppAxEnabled || !SetAppAxEnabled) return @"_AXSApplicationAccessibilitySetEnabled";
@@ -370,17 +410,20 @@ static NSArray<NSDictionary *> *visibleApps(void) {
     return out;
 }
 
+// Turns ApplicationAccessibility on when it is off; whether it did.
+static BOOL ensureEnabled(void) {
+    if (AppAxEnabled()) return NO;
+    // Marked first, so a stop that lands between the two still turns it back off.
+    gEnabledByUs = YES;
+    SetAppAxEnabled(1);
+    return YES;
+}
+
 static NSDictionary *observe(NSDictionary *req) {
     double t0 = now_ms();
     NSNumber *wait = number(req[@"wait_ms"]);
     double deadline = t0 + (wait ? wait.doubleValue : 8000);
-    BOOL enabledNow = NO;
-    if (!AppAxEnabled()) {
-        // Marked first, so a stop that lands between the two still turns it back off.
-        gEnabledByUs = YES;
-        SetAppAxEnabled(1);
-        enabledNow = YES;
-    }
+    BOOL enabledNow = ensureEnabled();
     NSMutableArray *processes = [NSMutableArray array];
     NSMutableSet *done = [NSMutableSet set];
     NSNumber *sb = number(req[@"springboard"]);
@@ -395,6 +438,175 @@ static NSDictionary *observe(NSDictionary *req) {
         [processes addObject:readProcess(pid.intValue, app[@"bundle"], @"app", deadline)];
     }
     return @{@"t": @"observe", @"v": @1, @"processes": processes, @"enabled_app_accessibility": @(enabledNow),
+             @"ms": @(now_ms() - t0)};
+}
+
+// ---- Watching ------------------------------------------------------------------------------
+
+// The notifications that lead to a read (spike S2): screen changed, layout changed, value changed,
+// focus moved, an app resumed or suspended, web load progress, input done or a view (dis)appeared,
+// an app launched. 1025 fires 100+ times in 6 s on an idle screen and is left out.
+static const int NOTES[] = {1000, 1001, 1005, 1017, 1021, 1072, 4002, 5000};
+static const int NOTE_APP_SWITCH = 1021, NOTE_EVENT = 4002;
+// The settle actions: an app answers each with a 4002 once its run loop is idle and once its
+// animations are done, in automation mode only.
+static const int ACTION_RUN_LOOP_IDLE = 0x7fa, ACTION_ANIMATIONS_DONE = 0x7fb;
+static NSString *const EVENT_IDLE = @"RunLoopIsIdle", *const EVENT_ANIMATIONS_DONE = @"AnimationsNonActive";
+
+static BOOL answer(int fd, NSDictionary *msg);
+
+// The watching connections' fds; held while a trigger is written, so none closes under a write.
+static pthread_mutex_t gWatchersLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableArray<NSNumber *> *gWatchers;
+// The settle answers seen, counted on the observer's thread and waited for by `settle`.
+static pthread_mutex_t gSettleLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t gSettleCond = PTHREAD_COND_INITIALIZER;
+static unsigned long gIdleAnswers, gAnimationAnswers;
+// The apps on screen at the last 1021 (the observer's thread only).
+static NSSet<NSNumber *> *gLastVisible;
+static NSString *gObserverError;
+
+static NSSet<NSNumber *> *visiblePids(void) {
+    NSMutableSet *out = [NSMutableSet set];
+    for (NSDictionary *app in visibleApps()) [out addObject:app[@"pid"]];
+    return out;
+}
+
+static BOOL automationOn(void) {
+    return AutomationEnabled && AutomationEnabled();
+}
+
+// One notification, on the observer's thread.
+static void onNote(AXObserverRef observer, AXUIElementRef el, int n, CFTypeRef info, void *context) {
+    @autoreleasepool {
+        pid_t pid = 0;
+        if (el) PidOf(el, &pid);
+        id payload = (__bridge id)info;
+        NSDictionary *d = [payload isKindOfClass:NSDictionary.class] ? payload : nil;
+        NSNumber *p = number(d[@"pid"]);
+        if (p.intValue > 0) pid = p.intValue;
+        NSString *event = text(d[@"event"]);
+        if (n == NOTE_EVENT && ([event isEqual:EVENT_IDLE] || [event isEqual:EVENT_ANIMATIONS_DONE])) {
+            pthread_mutex_lock(&gSettleLock);
+            if ([event isEqual:EVENT_IDLE]) gIdleAnswers++;
+            else gAnimationAnswers++;
+            pthread_cond_broadcast(&gSettleCond);
+            pthread_mutex_unlock(&gSettleLock);
+            return;
+        }
+        if (n == NOTE_APP_SWITCH) {
+            // Only an app on screen, or one that was: background processes send several a second
+            // for about a minute after boot.
+            NSSet *now = visiblePids();
+            BOOL onScreen = [now containsObject:@(pid)] || [gLastVisible containsObject:@(pid)] || ![now isEqual:gLastVisible];
+            gLastVisible = now;
+            if (!onScreen) return;
+        }
+        NSMutableDictionary *msg = [@{@"t": @"trigger", @"n": @(n), @"ms": @(now_ms())} mutableCopy];
+        if (pid > 0) msg[@"pid"] = @(pid);
+        if (event) msg[@"event"] = event;
+        pthread_mutex_lock(&gWatchersLock);
+        for (NSNumber *fd in gWatchers)
+            // A client that stopped reading (its send timeout passed) is hung up on: its thread
+            // sees the end and leaves.
+            if (!answer(fd.intValue, msg)) shutdown(fd.intValue, SHUT_RDWR);
+        pthread_mutex_unlock(&gWatchersLock);
+    }
+}
+
+// Creates the pid-0 observer on its own thread's run loop, once; nil, or why it couldn't.
+static NSString *startObserving(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (!ObserverCreate || !ObserverAdd || !ObserverSource || !SystemWide) {
+            gObserverError = @"AXObserverCreate";
+            return;
+        }
+        gWatchers = [NSMutableArray array];
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        __block NSString *error = nil;
+        NSThread *thread = [[NSThread alloc] initWithBlock:^{
+            AXObserverRef observer = NULL;
+            int rc = ObserverCreate(0, onNote, &observer);
+            if (rc || !observer) {
+                error = [NSString stringWithFormat:@"AXObserverCreate %d", rc];
+                dispatch_semaphore_signal(ready);
+                return;
+            }
+            AXUIElementRef systemWide = SystemWide();
+            for (unsigned i = 0; i < sizeof NOTES / sizeof *NOTES; i++) ObserverAdd(observer, systemWide, NOTES[i], NULL);
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), ObserverSource(observer), kCFRunLoopDefaultMode);
+            gLastVisible = visiblePids();
+            dispatch_semaphore_signal(ready);
+            for (;;) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 1e9, false);
+        }];
+        thread.qualityOfService = NSQualityOfServiceUserInitiated;
+        [thread start];
+        dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
+        gObserverError = error;
+    });
+    return gObserverError;
+}
+
+// A connection that asked to watch: the handshake, then triggers (written by the observer's
+// thread) until the client hangs up.
+static void watchOn(int fd) {
+    BOOL enabledNow = ensureEnabled();
+    NSString *missing = startObserving();
+    if (missing) {
+        answer(fd, @{@"t": @"error", @"code": @"unavailable", @"message": missing});
+        return;
+    }
+    struct timeval within = {.tv_sec = 1};
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &within, sizeof within);
+    pthread_mutex_lock(&gWatchersLock);
+    BOOL ok = answer(fd, @{@"t": @"watching", @"automation": @(automationOn()), @"enabled_app_accessibility": @(enabledNow)});
+    if (ok) [gWatchers addObject:@(fd)];
+    pthread_mutex_unlock(&gWatchersLock);
+    if (!ok) return;
+    char buf[256];
+    while (read(fd, buf, sizeof buf) > 0) {}
+    pthread_mutex_lock(&gWatchersLock);
+    [gWatchers removeObject:@(fd)];
+    pthread_mutex_unlock(&gWatchersLock);
+}
+
+static NSDictionary *settle(NSDictionary *req) {
+    double t0 = now_ms();
+    if (!automationOn())
+        return @{@"t": @"settle", @"automation": @NO, @"apps": @0, @"idle": @0, @"animations_done": @0, @"ms": @(now_ms() - t0)};
+    if (!PerformAction) return @{@"t": @"error", @"code": @"unavailable", @"message": @"AXUIElementPerformAction"};
+    ensureEnabled();
+    NSString *missing = startObserving();
+    if (missing) return @{@"t": @"error", @"code": @"unavailable", @"message": missing};
+    NSNumber *wait = number(req[@"wait_ms"]);
+    double deadline = t0 + (wait ? wait.doubleValue : 1000);
+    NSMutableArray<NSNumber *> *pids = [NSMutableArray array];
+    for (NSDictionary *app in visibleApps()) [pids addObject:app[@"pid"]];
+    NSNumber *sb = number(req[@"springboard"]);
+    if (!pids.count && sb.intValue > 0) [pids addObject:sb];
+    unsigned idle = 0, done = 0;
+    for (NSNumber *pid in pids) {
+        AXUIElementRef el = CreateAppElement(pid.intValue);
+        if (!el) continue;
+        pthread_mutex_lock(&gSettleLock);
+        unsigned long idle0 = gIdleAnswers, done0 = gAnimationAnswers;
+        pthread_mutex_unlock(&gSettleLock);
+        BOOL ran = PerformAction(el, ACTION_RUN_LOOP_IDLE) == 0;
+        ran = (PerformAction(el, ACTION_ANIMATIONS_DONE) == 0) || ran;
+        CFRelease(el);
+        pthread_mutex_lock(&gSettleLock);
+        while (ran && (gIdleAnswers == idle0 || gAnimationAnswers == done0)) {
+            double left = deadline - now_ms();
+            if (left <= 0) break;
+            struct timespec ts = {.tv_sec = (time_t)(left / 1000), .tv_nsec = (long)(fmod(left, 1000) * 1e6)};
+            pthread_cond_timedwait_relative_np(&gSettleCond, &gSettleLock, &ts);
+        }
+        if (gIdleAnswers != idle0) idle++;
+        if (gAnimationAnswers != done0) done++;
+        pthread_mutex_unlock(&gSettleLock);
+    }
+    return @{@"t": @"settle", @"automation": @YES, @"apps": @(pids.count), @"idle": @(idle), @"animations_done": @(done),
              @"ms": @(now_ms() - t0)};
 }
 
@@ -432,6 +644,9 @@ static BOOL answer(int fd, NSDictionary *msg) {
     return writeAll(fd, &len, 4) && writeAll(fd, body.bytes, body.length);
 }
 
+// Requests run one at a time, whichever connection they come on.
+static pthread_mutex_t gRequestLock = PTHREAD_MUTEX_INITIALIZER;
+
 static void serve(int fd) {
     for (;;) {
         uint32_t len;
@@ -446,10 +661,17 @@ static void serve(int fd) {
         @autoreleasepool {
             id req = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
             NSString *op = [req isKindOfClass:NSDictionary.class] ? req[@"op"] : nil;
+            if ([op isEqual:@"watch"]) {
+                watchOn(fd);
+                return;
+            }
             NSDictionary *msg;
+            pthread_mutex_lock(&gRequestLock);
             if ([op isEqual:@"ping"]) msg = @{@"t": @"pong"};
             else if ([op isEqual:@"observe"]) msg = observe(req);
+            else if ([op isEqual:@"settle"]) msg = settle(req);
             else msg = @{@"t": @"error", @"code": @"bad_request", @"message": @"unknown op"};
+            pthread_mutex_unlock(&gRequestLock);
             if (!answer(fd, msg)) return;
         }
     }
@@ -510,8 +732,11 @@ int main(int argc, char **argv) {
                 if (errno == EINTR) continue;
                 break;
             }
-            serve(c);
-            close(c);
+            // Each connection on its own thread: a watching one blocks until its client hangs up.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                serve(c);
+                close(c);
+            });
         }
         restore();
         unlink(gSocketPath);

@@ -11,6 +11,7 @@
 
 mod ax;
 pub mod axserver;
+pub mod axwatch;
 mod bundle;
 mod carplay;
 mod display;
@@ -28,7 +29,8 @@ pub mod surface_port;
 pub mod videotoolbox;
 mod watch;
 
-pub use axserver::{AXSERVER_ENTITLEMENTS, AXSERVER_SOURCE, AxServer};
+pub use axserver::{AXSERVER_ENTITLEMENTS, AXSERVER_SOURCE, AxServer, Triggers};
+pub use axwatch::{Change, Watch};
 pub use bundle::Bundles;
 pub use display::{Display, FrameWatch, ScreenWatch, Surface};
 pub use error::{Error, Result};

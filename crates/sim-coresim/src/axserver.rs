@@ -14,7 +14,10 @@
 //! stream is shut down and every later request fails; start a new server.
 //!
 //! The helper turns ApplicationAccessibility on for its first read when it is off, and turns it
-//! back off when it exits at stdin's EOF; a device that already had it on keeps it on.
+//! back off when it exits at stdin's EOF; a device that already had it on keeps it on, unless it was
+//! watched: [`AxServer::triggers`] and [`AxServer::settle`] make the helper create an AXObserver,
+//! and a process that did turns ApplicationAccessibility and automation mode off when it exits.
+//! `crate::axwatch` is the watch loop over them.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
@@ -24,6 +27,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use sim_core::a11y::ios_ax::{self, Observation, Reply, Screen};
+use sim_core::a11y::watch::{self, IosWatchMessage, Settled, pokes::Event};
 
 use crate::{Device, Error, Result};
 
@@ -83,7 +87,7 @@ impl AxServer {
 
     /// The server around an already started helper: its pid, stdin and stdout, and the socket it
     /// was told to listen on. The seam `start` goes through, so a test drives a stand-in.
-    fn from_parts(
+    pub(crate) fn from_parts(
         pid: Option<i32>,
         input: std::io::PipeWriter,
         output: impl Read + Send + 'static,
@@ -156,6 +160,11 @@ impl AxServer {
         self.pid
     }
 
+    /// The device's UDID; `None` for a test's stand-in.
+    pub fn udid(&self) -> Option<&str> {
+        self.udid.as_deref()
+    }
+
     /// Every window on screen with its tree: SpringBoard's (alerts included) and each on-screen
     /// app's (its keyboard included), web content hung under its host.
     pub fn observe(&mut self) -> Result<Observation> {
@@ -174,31 +183,112 @@ impl AxServer {
         }
     }
 
+    /// Settles the screen before a read (owner decision C on #2119): when the device's automation
+    /// mode is already on, the helper runs the run-loop-idle and animations-done actions on each
+    /// app on screen and waits up to `wait` for their answers; otherwise it answers at once with
+    /// `automation: false` and runs nothing. It never turns automation mode on.
+    pub fn settle(&mut self, wait: Duration) -> Result<Settled> {
+        let springboard = self.udid.as_deref().and_then(springboard_pid);
+        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let body = self.request_raw(&watch::ios_settle_request(springboard, wait_ms), wait)?;
+        match watch::parse_ios_watch(&body).map_err(service)? {
+            IosWatchMessage::Settled(s) => Ok(s),
+            other => Err(service(format!("the helper answered {other:?} to settle"))),
+        }
+    }
+
+    /// Opens the helper's trigger stream on a second connection: each notification that should
+    /// lead to a read arrives on `tx` as [`Event::Trigger`], and [`Event::Ended`] when the stream
+    /// ends. Answers whether the device's automation mode is on. Dropping the [`Triggers`] closes
+    /// the stream.
+    pub fn triggers(&self, tx: mpsc::Sender<Event>) -> Result<(Triggers, bool)> {
+        let mut stream = UnixStream::connect(&self.socket).map_err(|e| service(format!("connecting to the helper: {e}")))?;
+        stream.set_write_timeout(Some(WRITE_WITHIN)).ok();
+        stream.set_read_timeout(Some(READY_WITHIN)).ok();
+        let frame = ios_ax::encode_frame(&watch::ios_watch_request()).map_err(Error::Invalid)?;
+        stream.write_all(&frame).map_err(|e| service(format!("sending to the helper: {e}")))?;
+        let first = read_frame(&mut stream).map_err(|e| service(read_error(&e, READY_WITHIN)))?;
+        let automation = match watch::parse_ios_watch(&first).map_err(service)? {
+            IosWatchMessage::Watching { automation, .. } => automation,
+            other => return Err(service(format!("the helper answered {other:?} to watch"))),
+        };
+        stream.set_read_timeout(None).ok();
+        let mut reader = stream.try_clone().map_err(|e| service(format!("the trigger stream: {e}")))?;
+        let thread = std::thread::Builder::new()
+            .name("axserver-triggers".into())
+            .spawn(move || {
+                let why = loop {
+                    let body = match read_frame(&mut reader) {
+                        Ok(b) => b,
+                        Err(e) => break read_error(&e, Duration::ZERO),
+                    };
+                    match watch::parse_ios_watch(&body) {
+                        Ok(IosWatchMessage::Trigger(cause)) => {
+                            if tx.send(Event::Trigger(cause)).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(other) => break format!("the helper sent {other:?} on its trigger stream"),
+                        Err(e) => break e,
+                    }
+                };
+                tx.send(Event::Ended(why)).ok();
+            })
+            .map_err(|e| Error::Invalid(format!("thread: {e}")))?;
+        Ok((Triggers { stream, thread: Some(thread) }, automation))
+    }
+
     fn request(&mut self, body: &[u8]) -> Result<Reply> {
+        let wait = Duration::from_millis(self.wait_ms);
+        let answer = self.request_raw(body, wait)?;
+        ios_ax::parse(&answer, self.screen).map_err(service)
+    }
+
+    /// Sends one request and reads its answer's body, allowing `wait` plus the slack for it.
+    fn request_raw(&mut self, body: &[u8], wait: Duration) -> Result<Vec<u8>> {
         if let Some(why) = &self.broken {
             return Err(service(format!("the connection to the helper broke earlier ({why}); start a new one")));
         }
         let frame = ios_ax::encode_frame(body).map_err(Error::Invalid)?;
-        let answer = self.exchange(&frame).inspect_err(|why| {
+        let answer = self.exchange(&frame, wait.saturating_add(self.slack)).inspect_err(|why| {
             // The answer may still be on its way, or half read: nothing after it can be trusted.
             self.stream.shutdown(std::net::Shutdown::Both).ok();
             self.broken = Some(why.clone());
         });
-        ios_ax::parse(&answer.map_err(service)?, self.screen).map_err(service)
+        answer.map_err(service)
     }
 
     /// Sends one frame and reads one answer's body whole.
-    fn exchange(&mut self, frame: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    fn exchange(&mut self, frame: &[u8], within: Duration) -> std::result::Result<Vec<u8>, String> {
         self.stream.write_all(frame).map_err(|e| format!("sending to the helper: {e}"))?;
-        let within = Duration::from_millis(self.wait_ms).saturating_add(self.slack);
         self.stream.set_read_timeout(Some(within)).ok();
-        let mut header = [0u8; 4];
-        self.stream.read_exact(&mut header).map_err(|e| read_error(&e, within))?;
-        let len = ios_ax::frame_len(header)?;
-        let mut answer = vec![0u8; len];
-        self.stream.read_exact(&mut answer).map_err(|e| read_error(&e, within))?;
-        Ok(answer)
+        read_frame(&mut self.stream).map_err(|e| read_error(&e, within))
     }
+}
+
+/// The helper's trigger stream; dropping it closes the stream and joins its reader.
+pub struct Triggers {
+    stream: UnixStream,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for Triggers {
+    fn drop(&mut self) {
+        self.stream.shutdown(std::net::Shutdown::Both).ok();
+        if let Some(t) = self.thread.take() {
+            t.join().ok();
+        }
+    }
+}
+
+/// One frame's body: a refused length is `InvalidData`.
+fn read_frame(stream: &mut UnixStream) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let len = ios_ax::frame_len(header).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut body = vec![0u8; len];
+    stream.read_exact(&mut body)?;
+    Ok(body)
 }
 
 impl Drop for AxServer {
@@ -234,7 +324,7 @@ fn read_error(e: &std::io::Error, within: Duration) -> String {
 }
 
 /// A fresh socket path for one helper: in the temp directory when that fits `sun_path`, else `/tmp`.
-fn socket_path() -> Result<PathBuf> {
+pub(crate) fn socket_path() -> Result<PathBuf> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let name = format!("simee-ax-{}-{}.sock", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
     let path = [std::env::temp_dir(), PathBuf::from("/tmp")]
@@ -402,7 +492,19 @@ mod tests {
         // Retried while a process's accessibility server loads.
         assert!(AXSERVER_SOURCE.contains("c == -25215 || c == -25218"));
         assert!(AXSERVER_ENTITLEMENTS.contains("com.apple.runningboard.process-state"));
-        // It must not create an AXObserver: one resets the accessibility switches when it exits.
-        assert!(!AXSERVER_SOURCE.contains("AXObserverCreate("));
+        // Watching creates the pid-0 AXObserver (#2119), looked up by name like the rest; reading
+        // alone doesn't (an observer resets the accessibility switches when its process exits).
+        for symbol in ["AXObserverCreate", "AXObserverAddNotification", "AXUIElementPerformAction", "_AXSAutomationEnabled"] {
+            assert!(AXSERVER_SOURCE.contains(&format!("dlsym(RTLD_DEFAULT, \"{symbol}\")")), "{symbol} is looked up by name");
+        }
+        let observe = AXSERVER_SOURCE.split("static NSDictionary *observe(").nth(1).and_then(|s| s.split("\n}\n").next()).expect("observe");
+        assert!(!observe.contains("startObserving"), "a plain read creates no observer");
+        // It never turns automation mode on, and settle answers aren't triggers.
+        assert!(!AXSERVER_SOURCE.contains("_AXSSetAutomationEnabled"));
+        assert!(AXSERVER_SOURCE.contains("@\"RunLoopIsIdle\"") && AXSERVER_SOURCE.contains("@\"AnimationsNonActive\""));
+        // 1025 is too noisy to watch; the rest of spike S2's set is.
+        let notes = AXSERVER_SOURCE.split("static const int NOTES[] = {").nth(1).and_then(|s| s.split('}').next()).expect("NOTES");
+        let notes: Vec<u32> = notes.split(',').map(|n| n.trim().parse().expect("number")).collect();
+        assert_eq!(notes, watch::IOS_NOTIFICATIONS);
     }
 }

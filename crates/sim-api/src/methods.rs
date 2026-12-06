@@ -3606,6 +3606,12 @@ pub(crate) fn dispatch(s: &mut Session, method: &str, p: &Value) -> Result<Value
     if let Some(started) = started {
         crate::record::events::end(s, method, p, started, outcome.is_ok());
     }
+    // A watcher of the device reads after simee's own input and app calls (#2119).
+    if outcome.is_ok() && sim_core::a11y::watch::pokes::any() && matches!(crate::record::events::track_of(method), Some("input" | "app")) {
+        crate::stream::lookup(s, p, false)
+            .map(|t| sim_core::a11y::watch::pokes::poke(&t.udid, sim_core::a11y::watch::Cause::simee(method)))
+            .ok();
+    }
     let mut result = outcome?;
     if matches!(method, "boot" | "boot_many") {
         crate::links::reconcile(s);

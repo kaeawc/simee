@@ -350,6 +350,44 @@ So the reader starts at most one event-driven read, and sends at most one unsoli
 250 ms. The one read outside that limit is the one a new watcher causes: the newcomer gets it whole and
 the other watchers get a diff to it.
 
+### iOS triggers and settling
+
+The iOS reader (#2119, `sim_core::a11y::watch`, `sim_coresim::axwatch`) uses the same debounce, fed
+by two trigger sources, and settles the screen before it reads:
+
+- The helper's trigger stream: a pid-0 `AXObserver` on the system-wide element for notifications
+  1000, 1001, 1005, 1017, 1021, 1072, 4002 and 5000 (spike S2, `docs/research/a11y-tree.md`). 1025 is
+  left out (100+ in 6 s on an idle screen). A 1021 (an app resumed or suspended) counts only for an app
+  on screen or one that was at the last 1021: background processes send several a second for about a
+  minute after boot. A 4002 whose event is `RunLoopIsIdle` or `AnimationsNonActive` is an app
+  answering the settle actions, never a trigger.
+- simee's own calls on the device: the dispatcher pokes the device's watchers after every successful
+  input-track or app-track call (`tap`, `swipe`, `type`, `launch`, `terminate`, `open_url`...), and
+  `note_input` after a front end's own input, through `sim_core::a11y::watch::pokes`, a registry in the
+  process (`simee serve`).
+
+Settling follows the owner's decision C: by default a read waits until no trigger has come for 300 ms
+(held back at most 2 s after the first), on top of the 250 ms interval and the animation window. When
+the device's automation mode is already on, the helper instead runs the run-loop-idle (`0x7fa`) and
+animations-done (`0x7fb`) actions on each app on screen and waits up to 1 s for their 4002 answers
+and the quiet wait is skipped. simee never turns
+automation mode on for this: toggled per settle it was unreliable, and it adds container nodes (spike
+S4: Settings 134 to 167).
+
+A change carries its causes: each trigger the read answered, once with its count, in the order first
+seen (`{"source": "simee", "method": "tap", "count": 1}`, `{"source": "accessibility",
+"notification": 1021, "name": "app_switched", "pid": 812, "count": 1}`). A read that found nothing
+drops its causes. A static screen gets no read: there is no idle poll.
+
+Seen on iPhone 17 simulators, iOS 26.5 and 27.2, automation off: a static Settings screen made no read
+in 60 s; a tap through simee was a change; a tap and a home button press over HID
+with nothing poked were caught by 1001 and 1021 (automation off sends no 4002 for touches; with it on,
+`TouchEventsCompleted` came). In the first 20 to 45 s after a fresh boot the home screen really
+changes (widgets fill in, SpringBoard's tree becomes readable, the clock's minute) and each is a change.
+
+Watching has a cost on the device: a process that created a pid-0 `AXObserver` turns
+ApplicationAccessibility and automation mode off when it exits, whoever turned them on (spike S4).
+
 ## Versioning
 
 Every frame carries `wire`. Within version 1, changes are additive only: a new field, a new window
@@ -571,7 +609,10 @@ Where the code and this spec still differ, or the spec leaves a choice open.
 5. The cursor `watch {device, cursor, wait_ms}` isn't there: the reader pushes on a socket, and
    `sim_android::ui::Watch::next` gives the next diff or a reset. The API layer (#2121) owns the
    cursor and the [error codes](#errors) other than `busy` and `extract`.
-6. iOS: nothing yet (#2117, #2118); `source: "axserver"`, `native.traits` and the iOS key rule are
-   unimplemented.
+6. iOS: the helper (#2118) and the watch loop (#2119) produce `ios_ax::Observation`s and changes
+   with causes, not v1 frames yet; `source: "axserver"`, `native.traits` and the iOS key rule are
+   unimplemented, and nothing calls the watch from the API (#2121). A read whose process failed (an
+   app or SpringBoard whose accessibility server isn't loaded yet) is read again only at the next
+   trigger.
 7. The reader has five ops (`observe`, `watch`, `unwatch`, `ping`, `release`); `act` and
    `global_action` are #2115's work.
