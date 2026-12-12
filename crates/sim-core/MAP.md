@@ -156,6 +156,7 @@
 - `system_alert.rs` (system alerts in an observe frame, #3345: ANR, crash, permission, Allow Paste, location and other dialogs found by the framework's ids, window titles and iOS alert windows, buttons kinded allow, allow_once, deny or other by id or localized label (`testdata/uikitcore-paste-strings.tsv`, AutoMobile's UIKitCore Allow Paste table), and `pick` for accept, deny or a label; a system process's ANR is always answered with Wait)
 - `system_alert_tests.rs` (`system_alert`'s tests: the recorded API 36 ANR windows and permission prompt, iOS's recorded alert, every paste-table row)
 - `tasks.rs` (Android's tasks from `dumpsys activity activities`, #2483: each task's id, user, affinity, activity stack bottom to top, windowing mode and bounds, whichever of the layouts of API 24-36 has them, and the resumed task)
+- `tcc_photos.rs` (an iOS app's Photos access from its `kTCCServicePhotos` and `kTCCServicePhotosAdd` rows: a full grant implies add-only on iOS 27+, a stored full grant is unverified; AutoMobile's iOS 27.0 and 26.5 captures in `testdata/tcc_photos/`, #3639)
 - `textedit.rs` (`type`'s `mode` (keys, paste, auto) and the `clear` and `select` key chords, #1120)
 - `token.rs` (`same_token`, the constant-time token compare; no entropy source, so it builds on wasm, #3323)
 - `tooling_cleanup.rs` (a cleanup plan as data: candidates, their order, the token that binds a deletion to the reviewed plan, selection of candidates and devices; #864)

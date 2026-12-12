@@ -236,6 +236,7 @@ pub mod swc;
 pub mod system_alert;
 pub use sim_trace::swift_symbols;
 pub mod tasks;
+pub mod tcc_photos;
 pub mod textedit;
 pub mod thumbnail;
 pub mod token;
