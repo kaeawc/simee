@@ -353,6 +353,10 @@ impl Engine {
     }
 
     fn now(&self) -> smoltcp::time::Instant {
+        #[cfg(test)]
+        if self.shared.frozen_clock.load(Ordering::Relaxed) {
+            return smoltcp::time::Instant::ZERO;
+        }
         smoltcp::time::Instant::from_micros(self.epoch.elapsed().as_micros() as i64)
     }
 
@@ -977,7 +981,6 @@ impl Engine {
                     match s.send(|b| io_result((&mut &*stream).read(b))) {
                         Ok(Ok(0)) => {
                             f.host_eof = true;
-                            s.close();
                             break;
                         }
                         Ok(Ok(_)) => {}
@@ -991,6 +994,14 @@ impl Engine {
                         Err(_) => break,
                     }
                 }
+            }
+            // The host closed its half: FIN to the guest after what it sent. Once the guest has
+            // sent its own FIN, smoltcp's LAST-ACK takes an ACK that acknowledges nothing new as
+            // a duplicate and drops its window update (smoltcp 0.14), so data held back by the
+            // guest's full window would wait for a zero-window probe (1 s, then 2 s): the socket
+            // stays in CLOSE-WAIT, where window updates count, until the guest has it all (#3718).
+            if f.host_eof && s.may_send() && (s.state() != tcp::State::CloseWait || s.send_queue() == 0) {
+                s.close();
             }
         }
     }

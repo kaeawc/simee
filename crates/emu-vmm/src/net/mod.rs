@@ -203,6 +203,10 @@ struct Shared {
     /// last pass (for tests: `usize::MAX` with no rate).
     #[cfg(test)]
     down_room: AtomicUsize,
+    /// The engine's smoltcp clock stands still (for tests: no retransmit or zero-window probe
+    /// timer ever fires, so only the traffic itself moves a connection along).
+    #[cfg(test)]
+    frozen_clock: AtomicBool,
     ready: Mutex<Option<RxReady>>,
     /// The net thread stopped taking smoltcp's frames because `to_guest` was full: the worker
     /// wakes it once the guest has taken half.
@@ -267,6 +271,8 @@ impl Nat {
             shaper_built: AtomicBool::new(false),
             #[cfg(test)]
             down_room: AtomicUsize::new(usize::MAX),
+            #[cfg(test)]
+            frozen_clock: AtomicBool::new(false),
             ready: Mutex::new(None),
             guest_full: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -303,6 +309,12 @@ impl Nat {
     fn download_room(&self) -> Option<usize> {
         let room = self.shared.down_room.load(Ordering::Relaxed);
         self.shaper_built().then_some(room)
+    }
+
+    /// Stops the engine's smoltcp clock at zero from its next look (see [`Shared::frozen_clock`]).
+    #[cfg(test)]
+    fn freeze_clock(&self) {
+        self.shared.frozen_clock.store(true, Ordering::Relaxed);
     }
 
     #[cfg(test)]
