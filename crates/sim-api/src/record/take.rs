@@ -577,7 +577,12 @@ impl Take {
                     break;
                 }
             }
-            if last_tick.elapsed() >= Duration::from_secs(1) {
+            // A test that injects a tick failure doesn't wait out the second.
+            #[cfg(test)]
+            let injected = self.fail_tick.load(Ordering::SeqCst);
+            #[cfg(not(test))]
+            let injected = false;
+            if injected || last_tick.elapsed() >= Duration::from_secs(1) {
                 last_tick = Instant::now();
                 self.progress().dropped = sub.dropped();
                 if let Err(e) = self.tick() {

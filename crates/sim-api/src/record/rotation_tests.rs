@@ -144,7 +144,11 @@ mod on_a_display {
         assert!(rec.watches_rotations("pixel"));
         emu.turns.send(Some(Rotation::Deg180)).unwrap();
         emu.turns.send(Some(Rotation::Deg0)).unwrap();
-        wait_until("two turns", || events(&rec, &id).len() >= 2);
+        let take = rec.take(&id).unwrap();
+        wait_until("two turns", || {
+            take.flush_events();
+            events(&rec, &id).len() >= 2
+        });
         rec.call("record_stop", &json!({"id": id}), &mut devices).unwrap();
         assert!(!rec.watches_rotations("pixel"), "nothing records it: the watch went");
         let (lines, closed) = emu.join();
@@ -175,7 +179,11 @@ mod on_a_display {
         for (n, r) in [Rotation::Deg90, Rotation::Deg180].into_iter().enumerate() {
             let before = sim_hostclock::mono_ns();
             emu.turns.send(Some(r)).unwrap();
-            wait_until("the turn's line", || events(&rec, &id).len() > n);
+            let take = rec.take(&id).unwrap();
+            wait_until("the turn's line", || {
+                take.flush_events();
+                events(&rec, &id).len() > n
+            });
             spans.push((before, sim_hostclock::mono_ns()));
         }
         rec.call("record_stop", &json!({"id": id}), &mut devices).unwrap();
@@ -208,7 +216,11 @@ mod on_a_display {
         let second = rec.call("record_start", &json!({"device": "pixel"}), &mut devices).unwrap()["id"].as_str().unwrap().to_owned();
         assert_eq!(rec.rotation_watch_running("pixel"), Some(true), "re-armed on the restarted emulator");
         back.turns.send(Some(Rotation::Deg180)).unwrap();
-        wait_until("the turn on the restarted emulator", || !events(&rec, &second).is_empty());
+        let take = rec.take(&second).unwrap();
+        wait_until("the turn on the restarted emulator", || {
+            take.flush_events();
+            !events(&rec, &second).is_empty()
+        });
         let turn = &events(&rec, &second)[0];
         assert_eq!((&turn["src"], &turn["args"]), (&json!("guest"), &json!({"rotation": 180, "from": 90})), "from its own baseline");
         rec.call("record_stop", &json!({"id": first}), &mut devices).unwrap();
