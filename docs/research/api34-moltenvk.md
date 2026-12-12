@@ -6,8 +6,10 @@ boot the #351 touch-to-pixel probe saw no changed frame for any of its 60 taps, 
 Gboard blank on API 34 and 35. API 36 logs none of these errors. Issue #412.
 
 **Summary.** Every one of the failures is the same: the guest's ANGLE builds a pipeline whose
-vertex input format is a float format, while the shader reads that input as `uvec2`. Vulkan
-allows this; the values are just undefined. Metal refuses to compile it, so MoltenVK fails the
+vertex input format is a float format, while the shader reads that input as `uvec2`. Other
+drivers accept the pipeline and read the input as garbage; core Vulkan constrains the pairing at
+draw time (the vertex input interface rules, which `VK_EXT_legacy_vertex_attributes` relaxes), and
+this note hasn't checked which VUID applies. Metal refuses to compile it, so MoltenVK fails the
 pipeline and the draw is lost. No MoltenVK setting and no gfxstream feature changes that.
 KosmicKrisp, Mesa's Vulkan on Metal, which the SDK ships beside MoltenVK, compiles the same
 pipeline. So emu ran these guests on KosmicKrisp (#476). On API 34, though, KosmicKrisp leaves
@@ -188,7 +190,7 @@ again. API 35 stays on KosmicKrisp. `ANDROID_EMU_VK_ICD=kosmickrisp` still runs 
 for working on this. Google TV 34 and the Automotive and google-xr 34 images weren't checked.
 They draw their UI on the same stack, so they go back to MoltenVK with the phone.
 
-**Answered (#1240, by #1290): API 34 is black on every host driver, not only KosmicKrisp.** The
+**Answered (#1240, by #1290): API 34 is unusable on every host driver, not only KosmicKrisp** (black on KosmicKrisp and lavapipe; on MoltenVK the 212-color capture above is the pipelines Metal refuses dropped, with the rest drawn). The
 cause is the image's guest ANGLE, a 2024 build (2.1.24303), not the host's Vulkan driver. #1290
 ran the checks this note had planned on an API 34 phone: KosmicKrisp, lavapipe, `EMU_RENDERER_GL=1`
 and google-xr's ANGLE keys are all black, while google-xr 34, whose 2026 ANGLE asks for
