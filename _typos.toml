@@ -18,6 +18,8 @@ extend-exclude = [
   "crates/sim-core/testdata/compose-inspector-*.txt",
   # dumpsys captured from API 29 to 36 emulators (#2447): framework field names as they print them.
   "crates/sim-core/testdata/foreground/",
+  # dumpsys activity services captures (#3579): hashes and base64 paths as the framework prints them.
+  "crates/sim-core/testdata/car-projection/*.txt",
   # swcd's database from an iOS 27.2 simulator (#3052): base64 data in a keyed archive.
   "crates/sim-core/testdata/swc/",
   # Accessibility trees captured from real pages, in the languages those pages are written in.
