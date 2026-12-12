@@ -167,6 +167,7 @@ pub mod logcat;
 pub mod logline;
 pub mod logview;
 pub mod media;
+pub mod media_session;
 // Not on wasm: it builds on the perf store's records.
 #[cfg(not(target_family = "wasm"))]
 pub mod mem_artifacts;
