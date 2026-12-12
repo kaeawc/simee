@@ -71,6 +71,7 @@ mod data;
 mod database;
 mod debug;
 mod device;
+mod device_header;
 mod device_links;
 mod device_menu;
 mod disk_use;
@@ -114,6 +115,7 @@ mod recordings;
 mod registry;
 mod requests;
 mod resources;
+mod ripple;
 mod scan;
 mod scene;
 mod scope;
@@ -425,6 +427,10 @@ pub struct State {
     pub admission: admission::Gate,
     /// Who holds the selected device's lease ([`lease_notice`]).
     pub lease: lease_notice::Watch,
+    /// The selected device's foreground app ([`device_header`], #3443).
+    pub foreground: device_header::Watch,
+    /// The touch ripples ([`ripple`], #3443).
+    pub ripple: ripple::Ripples,
     /// The grid's thumbnails and their capture worker ([`thumbs`], #1351).
     pub thumbs: thumbs::Thumbs,
     /// The New device sheet and its calls ([`new_device`]).
@@ -956,6 +962,8 @@ fn init() -> State {
         shortcuts: shortcuts::Ui::default(),
         admission: admission::Gate::default(),
         lease: lease_notice::Watch::default(),
+        foreground: device_header::Watch::default(),
+        ripple: ripple::Ripples::default(),
         thumbs: thumbs::Thumbs::default(),
         new_device: new_device::NewDevice::default(),
         sidebar: sidebar::Live::default(),
@@ -1533,6 +1541,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
     changed |= device_menu::poll(s, tx);
     changed |= link_control::poll(s);
     changed |= lease_notice::poll(s, tx);
+    changed |= device_header::poll(s, tx, (t * 1000.0) as u64);
     if let Some(note) = s.car.take_ended() {
         s.status = Some(note.into());
         changed = true;
@@ -1802,6 +1811,7 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
         if !lease_notice::allow_input(s) {
             continue;
         }
+        note_touch(s, &input, t);
         match input {
             Input::Key(KeyAction::Home) => press_button(s, Button::Home, t, tx),
             Input::Key(KeyAction::Lock) => press_button(s, Button::Lock, t, tx),
@@ -1819,6 +1829,13 @@ fn poll(s: &mut State, t: f64, tx: &mut Tx) -> bool {
             input if vision_nav::input(s, &input) => {}
             input => apply(s, input),
         }
+    }
+    // The touch ripples run on the poll's clock: a frame each until the last ends (#3443).
+    s.ripple.now = t as f32;
+    changed |= s.ripple.prune(t as f32);
+    if s.ripple.active(t as f32) {
+        changed = true;
+        tx.wake_after(mark::FRAME);
     }
     // Option held or let go with the pointer still: the two touch points show or go (#1176).
     if two_fingers::on_mods(s, tx.mods()) {
@@ -2435,6 +2452,23 @@ pub fn live_point_of(turn: Rotation, raw: Option<(u32, u32)>, p: (f32, f32), edg
     }
 }
 
+/// An input on its way to the device: a touch rings on the screen, and the foreground app is
+/// read again soon ([`ripple`], [`device_header`], #3443).
+fn note_touch(s: &mut State, input: &Input, t: f64) {
+    let touch = match *input {
+        Input::Down(x, y) => Some((Phase::Down, x, y)),
+        Input::Up(x, y) => Some((Phase::Up, x, y)),
+        Input::Edge(x, y, phase, _) => Some((phase, x, y)),
+        _ => None,
+    };
+    if let Some((phase, x, y)) = touch {
+        s.ripple.touch(t as f32, phase, x, y);
+    }
+    if !matches!(input, Input::Hover(..) | Input::Leave | Input::Move(..)) {
+        s.foreground.header.note_input((t * 1000.0) as u64);
+    }
+}
+
 /// Sends one touch or keystroke input to the device on screen.
 fn apply(s: &State, input: Input) {
     // Another owner holds the device's lease: its input is theirs ([`lease_notice`]).
@@ -2572,6 +2606,7 @@ scene_sets![
     camera_tool::SCENES,
     compare::SCENES,
     database::SCENES,
+    device_header::SCENES,
     device_menu::SCENES,
     disk_use::SCENES,
     events::SCENES,

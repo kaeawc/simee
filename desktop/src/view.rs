@@ -51,6 +51,7 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
     let (reduced, stage) = (cx.is_reduced_motion(), on_layer(&host, t, stage(s, &tools, t, clock, leading, stage_w)));
     // The 3D view's environment holds its motion still under reduced motion (#1383).
     crate::scene::environment::note_reduced_motion(s, reduced);
+    s.ripple.note_reduced_motion(reduced);
     // A page of the left pane's bottom group takes the stage's place (#1348, #1349).
     let stage = match crate::placement::open_page(s).filter(|_| !s.presenting) {
         Some(pane) => on_layer(&host, t, crate::placement::page(s, pane, leading, t)),
@@ -766,6 +767,7 @@ fn stage(s: &State, tools: &Toolbar, t: Theme, clock: Option<f32>, leading: f32,
     let mut controls = row().key("controls").gap(8.0).center_y().on_layout(|s: &mut State, r: [f32; 4]| s.panes.toolbar_w = r[2].floor());
     // The device's name and the chevron of its actions menu, or the rename field (#608).
     controls = controls.child(crate::device_menu::title(s, t));
+    controls = controls.children(crate::device_header::view(s, t));
     let booted = s.selected_info().is_some_and(|d| d.state == DeviceState::Booted);
     let popped = s.selected.as_deref().filter(|u| s.popouts.is_open(u));
     // The selected device's own job only (#558): another device's boot isn't this one's.

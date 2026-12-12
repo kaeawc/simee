@@ -503,6 +503,10 @@ fn safe_color() -> Color {
     rune::oklcha(0.78, 0.18, 150.0, 0.9)
 }
 
+fn ripple_color(alpha: f32) -> Color {
+    rune::oklcha(0.8, 0.12, 240.0, alpha)
+}
+
 fn ruler_color() -> Color {
     rune::oklch(0.82, 0.17, 85.0)
 }
@@ -528,9 +532,32 @@ fn line(down: bool, at: f32, key: String) -> El {
     }
 }
 
+/// The touch ripples (#3443): rings where a tap, or a gesture's start and end, landed, timed by
+/// the poll's frame clock. None under reduce motion, and inert like every layer here.
+fn ripples(device: El, s: &State) -> El {
+    let (w, h) = s.screen_size();
+    let (vw, vh) = s.screen_points;
+    let frames = s.ripple.frames(s.ripple.now);
+    if frames.is_empty() || vw <= 0.0 || w == 0 || h == 0 {
+        return device;
+    }
+    device.children(frames.into_iter().enumerate().map(|(i, f)| {
+        let (x, y) = (f.at.0 * vw / w as f32, f.at.1 * vh / h as f32);
+        el().key(format!("overlay-ripple{i}"))
+            .absolute(x - f.radius, y - f.radius)
+            .size(f.radius * 2.0, f.radius * 2.0)
+            .radius(f.radius)
+            .border(2.0, ripple_color(f.alpha))
+            .fill(ripple_color(f.alpha * 0.3))
+            .instant_changes()
+            .inert()
+    }))
+}
+
 /// The grid's lines, the cutout and the safe area, and the ruler and the loupe: children of the
 /// screen element, inert.
 pub fn layer(device: El, s: &State) -> El {
+    let device = ripples(device, s);
     if !shown(s) {
         return device;
     }
@@ -787,6 +814,13 @@ fn scene_report(rotation: Rotation) -> sim_core::safe_area::SafeArea {
     }
 }
 
+/// `--scene ripple`: the iPhone a moment after a tap (#3443).
+pub fn scene_ripple(s: &mut State) {
+    crate::demo(s);
+    s.ripple.touch(0.0, sim_core::gesture::Phase::Down, 200.0, 420.0);
+    s.ripple.now = 0.1;
+}
+
 /// The dev overlays' headless scenes (#190).
 pub static SCENES: &[crate::Scene] = &[
     ("overlays", scene),
@@ -795,6 +829,7 @@ pub static SCENES: &[crate::Scene] = &[
     ("overlays-android-os", scene_android_os),
     ("overlays-loupe", scene_loupe),
     ("overlays-loupe-light", scene_loupe_light),
+    ("ripple", scene_ripple),
 ];
 
 #[cfg(test)]
@@ -833,6 +868,29 @@ mod tests {
         rt.state.actions.push(Action::Overlay(c));
         rt.frame(1.0 / 60.0);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn ripple_scene_draws_its_ring_and_it_ends_with_its_life() {
+        let mut rt = window(scene_ripple);
+        assert_eq!(keys(&rt, "overlay-ripple"), 1, "a ring is over the screen");
+        // The poll's clock moves on past the ripple's life: the ring goes.
+        rt.frame(5.0);
+        rt.frame(5.0 + 1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(keys(&rt, "overlay-ripple"), 0);
+    }
+
+    #[test]
+    fn ripple_none_under_reduce_motion_in_the_window() {
+        let mut s = crate::init();
+        scene_ripple(&mut s);
+        let mut rt = Runtime::new(s, crate::view::view, (1240.0, 870.0), Env::new(true, 2.0));
+        rt.set_system_reduced_motion(true);
+        rt.poll = Some(crate::poll);
+        rt.frame(0.0);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(keys(&rt, "overlay-ripple"), 0);
     }
 
     #[test]
