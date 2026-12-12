@@ -19,6 +19,7 @@ Per release, each with a `.sha256` in `shasum -a 256` format:
 | `simee-desktop-v<version>-<target>.tar.gz` | `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` | `simee-desktop` at the root |
 | `simee-desktop-v<version>-x86_64-pc-windows-msvc.zip` | Windows | `simee-desktop.exe` at the root |
 | `simee-v<version>-<target>.dmg` | both macOS targets | `simee.app` and an `Applications` link (`scripts/release/make-dmg.sh`, `hdiutil -format UDZO`) |
+| `install.sh`, `install.ps1` | macOS (Apple silicon) and Linux; Windows | the install line (`scripts/release/`, #3672): picks this host's CLI archive, checks its `.sha256`, installs per user and runs `simee setup`; release.yml's `install` job runs both on fresh runners before publishing ([install.md](install.md#the-install-line)) |
 | `simee-v<version>-x86_64-pc-windows-msvc.msi` | Windows | per-user install of `simee.exe`, `emu.exe`, `emulator\emu.exe`, `simee-desktop.exe` ([simee.wxs](../packaging/windows/simee.wxs)) |
 
 `simee.app` comes from `scripts/desktop-app.sh --target <target>`. The MSI is built with WiX v5

@@ -4,6 +4,63 @@ Each [release](https://github.com/auto-mobile-oss/simee/releases) carries the co
 desktop window for every host it supports. Every file has a `.sha256` beside it
 (`shasum -a 256 -c <file>.sha256` checks it).
 
+## The install line
+
+One command per host installs the command line (`simee`, `emu`) for your user, with no sudo,
+administrator, Gatekeeper or SmartScreen step:
+
+```sh
+curl -fsSL https://github.com/auto-mobile-oss/simee/releases/latest/download/install.sh | sh    # macOS (Apple silicon), Linux x86_64 and arm64
+```
+
+```powershell
+irm https://github.com/auto-mobile-oss/simee/releases/latest/download/install.ps1 | iex           # Windows x86_64 (Android only)
+```
+
+Releases after v0.5.1 carry both scripts. Each one:
+
+1. picks this host's archive and refuses a host with no build, saying why (Intel Macs:
+   [#242](https://github.com/auto-mobile-oss/simee/issues/242); Windows on arm64:
+   [#3671](https://github.com/auto-mobile-oss/simee/issues/3671); Linux with musl libc);
+2. downloads it and its `.sha256` and stops before unpacking anything when they don't match;
+3. installs into `~/.simee/bin` (macOS, Linux) or `%LOCALAPPDATA%\Programs\simee` (Windows, the
+   MSI's folder: it refuses to overwrite an MSI install);
+4. adds that folder to `PATH`: a line sourcing `~/.simee/bin/simee-env.sh` in `~/.profile`, and in
+   `~/.bashrc` and `~/.zshrc` when you use or have them (fish: `conf.d/simee.fish`); on Windows,
+   the user `PATH` in the registry. Open a new terminal to pick it up;
+5. runs `simee setup`, which asks before it downloads anything, accepts a license or needs sudo.
+   The script does none of those itself. A release without `setup` yet prints the next step instead.
+
+On macOS curl sets no quarantine attribute, so the ad-hoc signed `emu` runs with no Open Anyway;
+the script also clears one an archive carried and checks `emu` has the hypervisor entitlement.
+
+| Option | `install.sh` | `install.ps1` |
+| --- | --- | --- |
+| Install only, no `simee setup` | `--no-setup` | `-NoSetup` |
+| Leave `PATH` and the shell's files alone | `--no-modify-path` | `-NoModifyPath` |
+| Another folder | `--prefix DIR` | `-Prefix DIR` |
+| A given release | `--version 0.5.2` or `SIMEE_VERSION=0.5.2` | `-Version 0.5.2` or `$env:SIMEE_VERSION` |
+
+Options reach a piped script like this:
+
+```sh
+curl -fsSL https://github.com/auto-mobile-oss/simee/releases/latest/download/install.sh | sh -s -- --no-setup
+```
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/auto-mobile-oss/simee/releases/latest/download/install.ps1))) -NoSetup
+```
+
+To read a script before running it, download it and its `.sha256` from the
+[release](https://github.com/auto-mobile-oss/simee/releases), check it, then run it (`sh install.sh`,
+`powershell -ExecutionPolicy Bypass -File install.ps1`). To uninstall, delete the folder and the
+line the script added to your shell's files (or the entry in the user `PATH`). Install one way per
+host: the install line, Homebrew and Scoop each put their own `simee` on `PATH`. Every release
+runs both scripts on fresh macOS, Linux x86_64 and arm64, and Windows runners before it publishes
+(release.yml's `install` job), and a `.sha256` with one digit changed must make them fail.
+
+## Packages and downloads
+
 `simee ui` opens the desktop window. If the install didn't include it, `simee ui` asks, then
 downloads the release's desktop archive (`simee ui --yes` skips the question). Scoop's zip carries
 the desktop, so it also gets a "simee" Start menu entry:
@@ -58,7 +115,8 @@ macOS 14 and earlier also accept Control-click → **Open** in Finder. A Homebre
 none of this while the app is unsigned; the formula's copy (`brew install kaeawc/tap/simee`, opened
 with `simee ui`) is not quarantined, so it opens without asking. The command-line `emu` from a tarball can need the same
 Open Anyway the first time it runs (it is ad-hoc signed with the hypervisor entitlement), or
-`xattr -d com.apple.quarantine emu` on the extracted file.
+`xattr -d com.apple.quarantine emu` on the extracted file. [The install line](#the-install-line)
+downloads with curl, which sets no quarantine, so its `emu` needs neither.
 
 ## Windows: the installer
 
@@ -74,7 +132,9 @@ both ways on a fresh Windows runner ([development.md](development.md#developing-
 
 The installer and the programs are not yet code-signed, so SmartScreen stops the first run with
 "Windows protected your PC": choose **More info**, then **Run anyway**. The same applies to
-`simee-desktop.exe` from the zip.
+`simee-desktop.exe` from a zip a browser downloaded. [`install.ps1`](#the-install-line) downloads
+through PowerShell and clears the Mark of the Web from what it installs, so its `simee.exe` and
+`emu.exe` start without asking.
 
 Scoop installs the same programs from the zip; don't install both ways, or two `simee` folders
 end up on `PATH`.

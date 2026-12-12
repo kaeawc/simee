@@ -114,7 +114,18 @@ measured yet: [docs/benchmarks.md](docs/benchmarks.md). The full comparison:
 
 ## Quick start
 
-Install a release:
+Install a release, for your user, with no sudo or administrator (each line checks the download's
+SHA-256, then runs `simee setup`: [docs/install.md](docs/install.md#the-install-line)):
+
+```bash
+curl -fsSL https://github.com/auto-mobile-oss/simee/releases/latest/download/install.sh | sh   # macOS (Apple silicon), Linux
+```
+
+```powershell
+irm https://github.com/auto-mobile-oss/simee/releases/latest/download/install.ps1 | iex          # Windows: Android devices only
+```
+
+Or with a package manager:
 
 ```bash
 brew install kaeawc/tap/simee                 # macOS (Apple silicon) and Linux

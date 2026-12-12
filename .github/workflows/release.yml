@@ -435,10 +435,153 @@ jobs:
           "$dir/emu" -version
           "$dir/emulator/emu" -version
 
+  # The install line (#3672): scripts/release/install.sh on macOS and both Linux arches,
+  # install.ps1 on Windows, each into a fresh user directory with --no-setup / -NoSetup, from the
+  # archives `build` just made (SIMEE_RELEASE_URL). Then `simee --version`, `emu -accel-check` (it
+  # answers; a runner may have no hypervisor) and `simee doctor` run from the installed copy, and
+  # the seconds from the install line to doctor's answer go to the job summary. On macOS the
+  # archive is quarantined first, as a browser download is, and the installed `emu` must carry no
+  # quarantine and the hypervisor entitlement. A `.sha256` with one digit changed must fail the
+  # script before it installs anything. Publishing waits for it.
+  install:
+    needs: [version, build]
+    if: needs.version.outputs.mode != 'skip'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, os: macos-latest}
+          - {target: x86_64-unknown-linux-gnu, os: ubuntu-latest}
+          - {target: aarch64-unknown-linux-gnu, os: ubuntu-24.04-arm}
+          - {target: x86_64-pc-windows-msvc, os: windows-latest}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist
+      - name: install.sh, then simee, emu and doctor (macOS, Linux)
+        if: runner.os != 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          archive="dist/simee-v$VERSION-$TARGET.tar.gz"
+          if [ "$RUNNER_OS" = macOS ]; then
+            xattr -w com.apple.quarantine "0083;$(printf %x "$(date +%s)");Safari;" "$archive"
+            xattr -p com.apple.quarantine "$archive"
+          fi
+          home="$RUNNER_TEMP/home"
+          mkdir "$home"
+          now() { python3 -c 'import time; print(time.time())'; }
+          start=$(now)
+          HOME="$home" SHELL=/bin/bash SIMEE_VERSION="$VERSION" SIMEE_RELEASE_URL="file://$PWD/dist" \
+            sh scripts/release/install.sh --no-setup
+          bin="$home/.simee/bin"
+          HOME="$home" "$bin/simee" doctor
+          seconds=$(python3 -c "print(round($(now) - $start, 1))")
+          grep -qxF ". \"$bin/simee-env.sh\"" "$home/.profile"
+          # A new login shell finds simee through the line the script added.
+          [ "$(HOME="$home" bash -lc 'command -v simee')" = "$bin/simee" ]
+          "$bin/simee" --version
+          "$bin/emu" -version
+          # 0 with a usable hypervisor, 1 without (hosted macOS runners have none); either way it answers.
+          accel=$("$bin/emu" -accel-check) || true
+          echo "$accel"
+          grep -qx 'accel:' <<<"$accel"
+          if [ "$RUNNER_OS" = macOS ]; then
+            for f in "$bin/simee" "$bin/emu" "$bin/emulator/emu"; do
+              if xattr -p com.apple.quarantine "$f" 2>/dev/null; then
+                echo "::error::$f is quarantined"
+                exit 1
+              fi
+            done
+            grep -q com.apple.security.hypervisor <<<"$(codesign -d --entitlements - "$bin/emu" 2>/dev/null)"
+          fi
+          echo "| $TARGET | install.sh | $seconds s |" >> "$GITHUB_STEP_SUMMARY"
+      - name: A tampered .sha256 installs nothing (macOS, Linux)
+        if: runner.os != 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cp -R dist bad
+          sum="bad/simee-v$VERSION-$TARGET.tar.gz.sha256"
+          if [ "$(head -c1 "$sum")" = 0 ]; then d=1; else d=0; fi
+          sed "s/^./$d/" "$sum" > "$sum.new" && mv "$sum.new" "$sum"
+          home="$RUNNER_TEMP/home-bad"
+          mkdir "$home"
+          if HOME="$home" SIMEE_VERSION="$VERSION" SIMEE_RELEASE_URL="file://$PWD/bad" \
+            sh scripts/release/install.sh --no-setup; then
+            echo "::error::install.sh accepted a tampered .sha256"
+            exit 1
+          fi
+          [ ! -e "$home/.simee" ] && [ ! -e "$home/.profile" ]
+      # Windows PowerShell 5.1 first, what `irm | iex` runs on a stock Windows, then pwsh over it
+      # (an upgrade in place).
+      - name: install.ps1, then simee, emu and doctor (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          SIMEE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:SIMEE_RELEASE_URL = (Resolve-Path dist).Path
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\simee'
+          if (Test-Path $dir) { throw "$dir exists before the install" }
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/release/install.ps1 -NoSetup
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 (Windows PowerShell) exited with $LASTEXITCODE" }
+          & "$dir\simee.exe" doctor
+          if ($LASTEXITCODE -ne 0) { throw "simee doctor exited with $LASTEXITCODE" }
+          $seconds = [math]::Round($clock.Elapsed.TotalSeconds, 1)
+          pwsh -NoProfile -File scripts/release/install.ps1 -NoSetup
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 (pwsh, over the first install) exited with $LASTEXITCODE" }
+          $userPath = (Get-Item 'HKCU:\Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
+          $entries = @($userPath -split ';' | Where-Object { $_ -ieq $dir })
+          if ($entries.Count -ne 1) { throw "the user PATH has $dir $($entries.Count) times: $userPath" }
+          if ((Get-Item 'HKCU:\Environment').GetValueKind('Path') -ne 'ExpandString') { throw 'the user PATH is no longer REG_EXPAND_SZ' }
+          # A new process with the registry's PATH finds the installed simee.
+          $found = powershell.exe -NoProfile -Command "`$env:Path = [Environment]::GetEnvironmentVariable('Path','User') + ';' + [Environment]::GetEnvironmentVariable('Path','Machine'); (Get-Command simee).Source"
+          if ($found -ne "$dir\simee.exe") { throw "a new shell finds simee at '$found'" }
+          & "$dir\simee.exe" --version
+          & "$dir\emu.exe" -version
+          & "$dir\emulator\emu.exe" -version
+          $accel = & "$dir\emu.exe" -accel-check
+          $accel
+          if (-not ($accel -contains 'accel:')) { throw 'emu -accel-check printed no accel: block' }
+          "| $env:TARGET | install.ps1 | $seconds s |" | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+          # emu -accel-check's 1 (no hypervisor on the runner) would otherwise be the step's exit code.
+          exit 0
+      - name: A tampered .sha256 installs nothing (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          SIMEE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          Copy-Item -Recurse dist bad
+          $sum = "bad/simee-v$env:SIMEE_VERSION-$env:TARGET.zip.sha256"
+          $text = Get-Content -Raw $sum
+          $d = if ($text[0] -eq '0') { '1' } else { '0' }
+          Set-Content -NoNewline $sum ($d + $text.Substring(1))
+          $env:SIMEE_RELEASE_URL = (Resolve-Path bad).Path
+          $prefix = Join-Path $env:RUNNER_TEMP 'simee-bad'
+          pwsh -NoProfile -File scripts/release/install.ps1 -NoSetup -NoModifyPath -Prefix $prefix
+          if ($LASTEXITCODE -eq 0) { throw 'install.ps1 accepted a tampered .sha256' }
+          if (Test-Path $prefix) { throw "$prefix was created" }
+          exit 0
+
   # crates.io trusted publishing (OIDC): each crate's trusted publisher on crates.io is
   # repository auto-mobile-oss/simee, workflow release.yml, environment crates-io.
   publish:
-    needs: [version, build, launch, package]
+    needs: [version, build, launch, install, package]
     if: needs.version.outputs.mode == 'release'
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -503,6 +646,13 @@ jobs:
           if [ "$missing" = 1 ]; then
             echo "::warning::desktop job: $DESKTOP; the Windows CLI zip may lack simee-desktop.exe. Rerun the desktop job's failed legs, then this job, to attach the rest"
           fi
+      # The install line's scripts (#3672), so releases/latest/download/install.sh is this release's.
+      - name: Add install.sh and install.ps1
+        run: |
+          cp scripts/release/install.sh scripts/release/install.ps1 dist/
+          cd dist
+          sha256sum install.sh > install.sh.sha256
+          sha256sum install.ps1 > install.ps1.sha256
       - env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.version.outputs.version }}
