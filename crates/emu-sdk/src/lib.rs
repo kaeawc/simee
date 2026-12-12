@@ -12,6 +12,7 @@
 pub mod adb;
 pub mod dhu;
 pub mod fork;
+pub mod license;
 pub mod local;
 pub(crate) mod manifest;
 mod pinned;
@@ -90,6 +91,14 @@ pub enum Error {
     Layout(PathBuf, usize),
     #[error("package license '{0}' not accepted")]
     License(String),
+    #[error(
+        "downloading SDK packages needs your acceptance of the {terms}\n\
+         next: accept it with {how} (or set {env}=1), or run in a terminal and answer the prompt",
+        env = license::ENV
+    )]
+    LicenseRequired { terms: String, how: String },
+    #[error("the license was not accepted: {0}\nnothing was downloaded")]
+    LicenseDeclined(String),
     #[error("{0}: no emulator/lib64/{1} in the archive")]
     NoRenderer(PathBuf, &'static str),
     #[error("no rollback copy of '{0}' (one is kept for {days} days after an apply replaces it)", days = stage::RETENTION_DAYS)]

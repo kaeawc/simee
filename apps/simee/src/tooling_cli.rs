@@ -8,6 +8,8 @@ use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde_json::{Value, json};
 
+use crate::license_cli as license;
+
 #[derive(Subcommand)]
 pub enum ToolingCmd {
     /// What the host's tools take: Android's system images, simee's renderer, the SDK's own
@@ -160,9 +162,14 @@ pub struct InstallArgs {
     /// Say what would be downloaded and change nothing.
     #[arg(long)]
     pub dry_run: bool,
-    /// Answer the policy's prompt: a person already agreed.
+    /// Answer the policy's prompt: a person already agreed. It does not accept a license.
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// Accept the license of what is downloaded (the Android Software Development Kit License for
+    /// most packages). A run with no terminal, or with --yes, downloads nothing without it.
+    /// `SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1` does the same.
+    #[arg(long)]
+    pub accept_android_sdk_license: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -178,9 +185,12 @@ pub struct StageArgs {
     /// `android` (default): SDK packages. `ios`: simulator runtimes, named by build (`ios:24B8118`).
     #[arg(long, value_parser = ["android", "ios"], default_value = "android")]
     pub platform: String,
-    /// Answer the policy's prompt: a person already agreed.
+    /// Answer the policy's prompt: a person already agreed. It does not accept a license.
     #[arg(long, short = 'y')]
     pub yes: bool,
+    /// Android: accept the license of what is downloaded (see `tooling install`).
+    #[arg(long)]
+    pub accept_android_sdk_license: bool,
     #[arg(long)]
     pub json: bool,
 }
@@ -362,14 +372,17 @@ pub fn run(command: ToolingCmd, call: &mut dyn FnMut(&str, Value) -> Result<Valu
                 print_xcode(&r, path.is_some() || unpin, out)?;
             }
         }
-        ToolingCmd::Install(InstallArgs { items, api, tag, abi, channel, dry_run, yes, json }) => {
-            let params = json!({"items": (!items.is_empty()).then_some(items), "api": api, "tag": tag, "abi": abi, "channel": channel, "dry_run": dry_run});
+        ToolingCmd::Install(InstallArgs { items, api, tag, abi, channel, dry_run, yes, accept_android_sdk_license, json }) => {
+            let mut params = json!({"items": (!items.is_empty()).then_some(items), "api": api, "tag": tag, "abi": abi, "channel": channel, "dry_run": dry_run});
+            license::param(&mut params, accept_android_sdk_license);
             change("tooling_install", params, yes, json, call, out, ask)?;
         }
-        ToolingCmd::Stage(StageArgs { items, channel, platform, yes, json }) => {
+        ToolingCmd::Stage(StageArgs { items, channel, platform, yes, accept_android_sdk_license, json }) => {
             let mut params = json!({"items": (!items.is_empty()).then_some(items), "channel": channel});
             if platform == "ios" {
                 params["platform"] = json!("ios");
+            } else {
+                license::param(&mut params, accept_android_sdk_license);
             }
             change("tooling_stage", params, yes, json, call, out, ask)?;
         }
@@ -654,10 +667,13 @@ fn change(
         if method != "tooling_rollback" {
             params["items"] = json!(ids);
         }
-        r = call(method, params)?;
+        r = call(method, params.clone())?;
         if let Some(results) = r["results"].as_array_mut() {
             results.splice(0..0, done);
         }
+    }
+    if matches!(method, "tooling_install" | "tooling_stage") {
+        r = license::accept(method, r, &mut params, yes, call, ask)?;
     }
     if json {
         writeln!(out, "{}", serde_json::to_string_pretty(&r)?)?;
@@ -1441,7 +1457,14 @@ mod tests {
         let mut out = Vec::new();
         let mut asked = Vec::new();
         run(
-            ToolingCmd::Stage(StageArgs { items: vec![], channel: None, platform: "android".into(), yes: false, json: false }),
+            ToolingCmd::Stage(StageArgs {
+                items: vec![],
+                channel: None,
+                platform: "android".into(),
+                yes: false,
+                accept_android_sdk_license: false,
+                json: false,
+            }),
             &mut |m, p| {
                 calls.push((m.to_owned(), p.clone()));
                 Ok(if p["confirm"] == true { staged.clone() } else { ask_reply() })
@@ -1468,7 +1491,14 @@ mod tests {
         let mut calls = 0;
         let mut out = Vec::new();
         let e = run(
-            ToolingCmd::Stage(StageArgs { items: vec![], channel: None, platform: "android".into(), yes: false, json: false }),
+            ToolingCmd::Stage(StageArgs {
+                items: vec![],
+                channel: None,
+                platform: "android".into(),
+                yes: false,
+                accept_android_sdk_license: false,
+                json: false,
+            }),
             &mut |_, _| {
                 calls += 1;
                 Ok(ask_reply())

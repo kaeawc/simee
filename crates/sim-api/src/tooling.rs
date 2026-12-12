@@ -116,6 +116,8 @@ pub fn call(s: &mut crate::methods::Session, method: &str, p: &Value) -> Result<
                 minute: change::local_minute(),
                 have: &|item, o| install::host_have(&sdk, item, o),
                 resolve: &|item, o| install::host_resolve(&sdk, item, o),
+                terms: &|d| install::host_terms(&sdk, d),
+                env_accepts: emu_sdk::license::env_accepts(),
             };
             install::run(&view, &o)
         }
@@ -229,6 +231,8 @@ impl Changing {
             sdk,
             avd_home: &self.env.avd_home,
             state: &self.state,
+            terms: |sdk, d| sdk.terms_of(d),
+            env_accepts: emu_sdk::license::env_accepts(),
             // Fresh each time: the processes are listed again, so a device that started or stopped
             // since the last look is seen.
             inventory: Box::new(|| inventory(&scan_for(&self.env, Sizes::None).0, None).unwrap_or_else(|_| json!({"items": []}))),

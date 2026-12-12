@@ -14,6 +14,9 @@
 # Writes <out dir>/<tag>-<api>.tsv (one line, see windows-matrix-summary.sh for its fields) and
 # <out dir>/<tag>-<api>.log (the provisioning output and the serial console).
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 if [[ "${1:-}" == "--timed-out" ]]; then
   tag="${2:?usage: windows-matrix-cell.sh --timed-out <tag> <api> <out dir>}"
   api="${3:?missing API level}"

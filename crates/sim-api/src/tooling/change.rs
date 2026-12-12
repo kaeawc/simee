@@ -89,6 +89,8 @@ pub struct StageOptions {
     pub items: Option<Vec<String>>,
     pub channel: &'static str,
     pub confirm: bool,
+    /// `accept_android_sdk_license` (#3029).
+    pub accept_license: bool,
 }
 
 pub fn stage_options(p: &Value) -> Result<StageOptions, String> {
@@ -97,7 +99,12 @@ pub fn stage_options(p: &Value) -> Result<StageOptions, String> {
         Some(c) => emu_sdk::update::parse_channel(c).map_err(|e| e.to_string())?,
         None => "stable",
     };
-    Ok(StageOptions { items: items_param(p)?, channel, confirm: opt_bool(p, "confirm")?.unwrap_or(false) })
+    Ok(StageOptions {
+        items: items_param(p)?,
+        channel,
+        confirm: opt_bool(p, "confirm")?.unwrap_or(false),
+        accept_license: opt_bool(p, "accept_android_sdk_license")?.unwrap_or(false),
+    })
 }
 
 /// What `when` and `wait_secs` ask of an apply or rollback.
@@ -216,6 +223,10 @@ pub struct HostView<'a> {
     pub minute: Option<u32>,
     /// How often `when: "idle"` looks again.
     pub poll: Duration,
+    /// The license a download is under.
+    pub terms: fn(&Sdk, &emu_sdk::Download) -> emu_sdk::license::Terms,
+    /// Whether `SIMEE_ACCEPT_ANDROID_SDK_LICENSE` says yes.
+    pub env_accepts: bool,
 }
 
 /// The ids of the installed managed packages in `inventory`.
@@ -239,8 +250,15 @@ fn report(method: &str, results: Vec<Value>, rules: &Rules) -> Value {
         "method": method,
         "done": count("staged") + count("applied") + count("rolled_back"),
         "needs_confirmation": count("needs_confirmation") > 0,
+        "needs_license": count("needs_license") > 0,
         "results": results,
     });
+    if count("needs_license") > 0 {
+        out["license_note"] = json!(
+            "nothing was downloaded for the items that need a license: read it at the URL each names, then repeat the call with \
+             `accept_android_sdk_license: true` (or set SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1 where simee runs)"
+        );
+    }
     if count("needs_confirmation") > 0 {
         out["note"] =
             json!("nothing was changed for the items that need confirmation: ask a person, then repeat the call with `confirm: true`");
@@ -363,12 +381,12 @@ pub fn stage(h: &HostView, o: &StageOptions, candidates: &[(Package, Check)]) ->
         }
         n += 1;
         call_step("staging", n - 1, total, format!("{}: checking", pkg.id));
-        results.push(stage_one(h, o.confirm, &rules, pkg, check, (n - 1, total)));
+        results.push(stage_one(h, o, &rules, pkg, check, (n - 1, total)));
     }
     Ok(report("tooling_stage", results, &rules))
 }
 
-fn stage_one(h: &HostView, confirm: bool, rules: &Rules, pkg: &Package, check: &Check, step: (u64, u64)) -> Value {
+fn stage_one(h: &HostView, o: &StageOptions, rules: &Rules, pkg: &Package, check: &Check, step: (u64, u64)) -> Value {
     let id = pkg.id.as_str();
     if pkg.id == RENDERER_ID {
         return result(
@@ -385,7 +403,7 @@ fn stage_one(h: &HostView, confirm: bool, rules: &Rules, pkg: &Package, check: &
     let rev = d.revision.to_string();
     let info = json!({"installed": pkg.revision.map(|r| r.to_string()), "revision": rev, "channel": d.channel, "archive_bytes": d.size});
     let action = Action { class: Class::Download, id, revision: Some(&rev), in_use: None, unreferenced: false };
-    match tooling_apply::gate(rules.decide(h.minute, &action), confirm) {
+    match tooling_apply::gate(rules.decide(h.minute, &action), o.confirm) {
         Gate::Refused(why) => return result(id, "refused", json!({"reason": why, "revision": rev})),
         Gate::NeedsPerson(why) => {
             let mut fields = ask_fields(why, info);
@@ -398,6 +416,14 @@ fn stage_one(h: &HostView, confirm: bool, rules: &Rules, pkg: &Package, check: &
     if let Err(why) = tooling_apply::check_space((h.free)(h.sdk.root()), need, &format!("{id} r{rev}")) {
         return result(id, "refused", json!({"reason": why, "revision": rev, "space_needed": need}));
     }
+    // The license comes before the first byte (#3029), as in `tooling_install`.
+    let terms = (h.terms)(h.sdk, d);
+    let accepted = super::install::license_check(h.sdk.root(), &terms, o.accept_license, h.env_accepts, id, &d.path, &rev);
+    let via = match accepted {
+        Ok(v) => v,
+        Err(refused) => return refused,
+    };
+    call_step("staging", step.0, step.1, format!("{id}: license {} (accepted: {})", terms.line(), via.name()));
     let mut sdk = h.sdk.clone();
     let name = id.to_owned();
     sdk.hooks = emu_sdk::Hooks {

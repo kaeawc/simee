@@ -13,6 +13,9 @@
 # libprotobuf-dev protobuf-compiler libabsl-dev libbrotli-dev liblz4-dev libzstd-dev libgtest-dev
 # libpcre2-dev libusb-1.0-0-dev (CI installs them).
 set -euo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 pin=$root/crates/emu-sdk/adb-pin.txt

@@ -34,6 +34,9 @@
 # and lite arms with --settle 20 --window 20, a smoke test and not a number to publish.
 # Reproduces docs/android.md's software-lite table.
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 . "$(dirname "$0")/lib.sh"
 qemu=${EMU_QEMU:-}
 image=system-images/android-36/default/x86_64

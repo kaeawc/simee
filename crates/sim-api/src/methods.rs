@@ -104,28 +104,36 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "tooling_install",
-        "platform?(android), api?, tag?, abi?, items?, channel?(stable|beta|dev|canary), dry_run?, confirm?",
+        "platform?(android), api?, tag?, abi?, items?, channel?(stable|beta|dev|canary), dry_run?, confirm?, accept_android_sdk_license?",
         "Install what the SDK lacks, from nothing (#2374, part of #2361): an Android system image (`api`, such as 36; `tag` default \
          google_apis; `abi` default this host's: arm64-v8a, or x86_64 on x86_64 hosts), platform-tools and simee's renderer. `items` \
          names `system-image` (needs `api`), `platform-tools` and `simee-renderer`; default: all three with `api`, the last two without. \
          A package the SDK already has is `have` and never fetched again or replaced (`tooling_stage` and `tooling_apply` update). \
          Goes through the policy's `download` class like `tooling_stage` (a pin or `never` refuses; `ask` needs `confirm: true`, which \
          the CLI prompt and MCP confirmation supply after a person says yes; `auto` runs only for a revision the lock names) and \
-         refuses with the numbers when the SDK's volume lacks room. Creates the SDK root when there is none. Per item `status`: \
-         `installed`, `have`, `needs_confirmation`, `refused`, `skipped` (no archive for this host), `would_install` (`dry_run`), \
+         refuses with the numbers when the SDK's volume lacks room. Creates the SDK root when there is none. Before the first download \
+         the package's license is named (its title and URL, in the `license` of a result; the Android Software Development Kit \
+         License, or the preview or vendor license a package is under): a call with no acceptance is refused as `needs_license` \
+         (top-level `needs_license`) and downloads nothing; repeat it with `accept_android_sdk_license: true` after a person has \
+         read the license, or set `SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1` where simee runs. An acceptance is recorded in the SDK's \
+         `licenses/` the way `sdkmanager --licenses` records it, so one made there needs no param. Per item `status`: \
+         `installed`, `have`, `needs_confirmation`, `needs_license`, `refused`, `skipped` (no archive for this host), `would_install` (`dry_run`), \
          `failed`, `canceled`. A long call: progress per item, and a cancel stops the download (a partial file stays to resume). iOS \
          runtimes are `tooling_stage` and `tooling_apply` with `platform: ios`",
     ),
     (
         "tooling_stage",
-        "platform?(android|ios), items?, channel?(stable|beta|dev|canary), confirm?",
+        "platform?(android|ios), items?, channel?(stable|beta|dev|canary), confirm?, accept_android_sdk_license?",
         "Download, verify and unpack the newest revision of installed Android packages that have an update (#862, part of #834), \
          beside the SDK; the installed package isn't touched. `items` names packages (ids as `tooling_inventory` and `tooling_check` \
          give them; default: every one with an update), `channel` as in `tooling_check`. Goes through the policy's `download` class \
          (a pin or `never` refuses; `ask` needs `confirm: true`, which the CLI prompt and MCP confirmation supply after a person \
          says yes; `auto` runs only for a revision the lock file names) and refuses with the numbers when the SDK's volume lacks \
-         room (the archive, its unpacked copy and a margin). A complete stage is reused and a partial download resumes. Per item \
-         `status`: `staged`, `needs_confirmation`, `refused`, `skipped` (not an update, or the renderer, which `tooling_apply` \
+         room (the archive, its unpacked copy and a margin). Android downloads also need the package's license accepted, as \
+         `tooling_install` says (#3029): without `accept_android_sdk_license: true`, `SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1` or an \
+         acceptance remembered for the SDK root an item is `needs_license`, naming the license and its URL, and nothing is \
+         downloaded. A complete stage is reused and a partial download resumes. Per item \
+         `status`: `staged`, `needs_confirmation`, `needs_license`, `refused`, `skipped` (not an update, or the renderer, which `tooling_apply` \
          fetches itself), `failed`, `canceled`. The SDK's own `emulator` package isn't managed and can't be named. iOS (macOS, #867): `items` names \
          simulator runtime builds (`tvos:24K122`; default: every SDK pairing the inventory calls `missing` that needs a download), \
          each downloaded with `xcodebuild -downloadPlatform <OS> -buildVersion <build> -exportPath` into `<state dir>/apple-staged/` \
@@ -287,7 +295,7 @@ pub const METHODS: &[(&str, &str, &str)] = &[
     ),
     (
         "create",
-        "name, platform?(ios|android), form_factor?, boot?, admission?(ignore|refuse), created_by?, companion?, kind?; iOS: device_type, runtime?(default: the newest installed runtime of the device type's OS; `26.5` and `iOS 26` match), profile?(slim|automobile), set?; Android: lcd?(WxH[@DPI]), ram_mb?, heap_mb?, cores?, disk_mb?, system_image?(default: the newest installed image that fits the form factor, the host ABI first; an API level such as `36` takes the default tag and the host ABI; giving one implies platform android), install?, confirm?, device?(pixel_fold|surface_duo)",
+        "name, platform?(ios|android), form_factor?, boot?, admission?(ignore|refuse), created_by?, companion?, kind?; iOS: device_type, runtime?(default: the newest installed runtime of the device type's OS; `26.5` and `iOS 26` match), profile?(slim|automobile), set?; Android: lcd?(WxH[@DPI]), ram_mb?, heap_mb?, cores?, disk_mb?, system_image?(default: the newest installed image that fits the form factor, the host ABI first; an API level such as `36` takes the default tag and the host ABI; giving one implies platform android), install?, confirm?, accept_android_sdk_license?, device?(pixel_fold|surface_duo)",
         "Create a device. form_factor is checked against the device type (iOS) or the system image (Android) and shapes a new AVD. \
          iOS: profile writes that set of daemons off before the first boot (`automobile`: wallpaper, widgets and Live Activities, \
          as AutoMobile provisions a simulator; returned as `profile` with `applied` and `reason` on every runtime: `true` on iOS 18.6 and newer (measured to read the file), \
@@ -305,7 +313,10 @@ pub const METHODS: &[(&str, &str, &str)] = &[
          fast, creating nothing, unless the verdict is admit. Android `install: true` (#2374) installs the system image first when \
          it is missing, as `tooling_install` does (its download policy, free-space check and progress): the image needs a person's \
          yes, so without `confirm: true` nothing is installed or created and the reply is `{needs_confirmation: true, install}` \
-         with what would be fetched; repeat the call with `confirm: true` after asking. `boot: true` boots the device once it is \
+         with what would be fetched; repeat the call with `confirm: true` after asking. The download also needs the package's license \
+         accepted (`accept_android_sdk_license: true`, or `SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1`, or an acceptance remembered for the SDK \
+         root): without it nothing is installed or created and the reply is `{needs_license: true, install}` naming the license and its \
+         URL (as `tooling_install` does). `boot: true` boots the device once it is \
          created, the way `boot` does (admission with the call's `admission` and `admission_timeout_s`, the boot recorded for `storage`, progress and cancel), and returns the boot's result as `boot`; a boot that fails leaves the device and says so",
     ),
     (
@@ -5195,18 +5206,21 @@ fn stepped(s: &mut Session, method: &str, p: &Value) -> Result<Value, String> {
 /// `create {install: true}` (#2374): installs the system image `image` when the SDK lacks it, through
 /// `tooling_install` (policy, space check, progress). `Ok(Some(reply))` is a reply to return
 /// instead of creating: the image needs a person's yes. `Ok(None)`: it is installed now.
-fn install_missing_image(s: &mut Session, image: &str, confirm: bool) -> Result<Option<Value>, String> {
+fn install_missing_image(s: &mut Session, image: &str, confirm: bool, accept_license: bool) -> Result<Option<Value>, String> {
     if s.android.backend().runtimes().iter().any(|r| r.identifier == image) {
         return Ok(None);
     }
     let spec = sim_core::android_image::resolve_spec(image, sim_core::form_factor::host_abi())?;
-    let params = json!({"items": ["system-image"], "api": spec.api, "tag": spec.tag, "abi": spec.abi, "confirm": confirm});
+    let params = json!({"items": ["system-image"], "api": spec.api, "tag": spec.tag, "abi": spec.abi, "confirm": confirm, "accept_android_sdk_license": accept_license});
     let r = dispatch(s, "tooling_install", &params)?;
     let item = &r["results"][0];
     match item["status"].as_str() {
         Some("installed" | "have") => Ok(None),
         Some("needs_confirmation") => Ok(Some(json!({"needs_confirmation": true, "install": r, "note": format!(
             "{image} isn't installed and nothing was created: ask a person, then repeat the call with `confirm: true`")}))),
+        Some("needs_license") => Ok(Some(json!({"needs_license": true, "install": r, "note": format!(
+            "{image} isn't installed and nothing was created: its license needs accepting. Read it at the URL in `install`, then repeat \
+             the call with `accept_android_sdk_license: true`")}))),
         other => Err(format!(
             "can't install {image} ({}): {}",
             other.unwrap_or("no result"),
@@ -5504,7 +5518,12 @@ fn dispatch_method(s: &mut Session, method: &str, p: &Value) -> Result<Value, St
                         }
                     };
                     if opt_bool(p, "install")?.unwrap_or(false)
-                        && let Some(needs) = install_missing_image(s, &image, opt_bool(p, "confirm")?.unwrap_or(false))?
+                        && let Some(needs) = install_missing_image(
+                            s,
+                            &image,
+                            opt_bool(p, "confirm")?.unwrap_or(false),
+                            opt_bool(p, "accept_android_sdk_license")?.unwrap_or(false),
+                        )?
                     {
                         return Ok(needs);
                     }

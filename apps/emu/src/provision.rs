@@ -31,6 +31,35 @@ fn sdk(env: &Env, opts: &Opts) -> Result<Sdk> {
     Ok(sdk)
 }
 
+/// The license check before a download from Google's repository (#3029): names `d`'s license
+/// (title and URL), then accepts it by `-accept-licenses`, `SIMEE_ACCEPT_ANDROID_SDK_LICENSE`, an
+/// acceptance remembered for this SDK root, or a yes at a terminal, and otherwise refuses.
+fn accept_license(sdk: &Sdk, opts: &Opts, d: &emu_sdk::Download) -> Result<()> {
+    let mut terminal = emu_sdk::license::ask_on_terminal();
+    let ask = terminal.as_mut().map(|f| f as &mut dyn FnMut(&emu_sdk::license::Terms) -> bool);
+    license_gate(sdk.root(), &sdk.terms_of(d), opts.accept_licenses, emu_sdk::license::env_accepts(), ask)
+}
+
+/// [`accept_license`] with the host's answers given: the flag, the variable and a person to ask.
+fn license_gate(
+    root: &std::path::Path,
+    terms: &emu_sdk::license::Terms,
+    flag: bool,
+    env: bool,
+    ask: Option<&mut dyn FnMut(&emu_sdk::license::Terms) -> bool>,
+) -> Result<()> {
+    use emu_sdk::license::{self, Consent, Via};
+    let mut consent = Consent { flag, env, how: "-accept-licenses", ask };
+    if consent.ask.is_none() && !flag && !env && !license::is_remembered(root, terms) {
+        eprintln!("emu: license: {}", terms.line());
+    }
+    match license::require(root, terms, &mut consent)? {
+        Via::Remembered | Via::Asked => {}
+        via => println!("license: {} (accepted by {})", terms.line(), via.name()),
+    }
+    Ok(())
+}
+
 /// The channels `-channel` allows: stable alone by default.
 fn channels(opts: &Opts) -> &'static [&'static str] {
     opts.channel.as_deref().and_then(emu_sdk::channels_up_to).unwrap_or(&emu_sdk::CHANNELS[..1])
@@ -215,6 +244,7 @@ fn install(sdk: &Sdk, opts: &Opts, path: &str, resolve: impl FnOnce() -> emu_sdk
         println!("  into {}", sdk.root().join(&dir).display());
         return Ok(());
     }
+    accept_license(sdk, opts, &d)?;
     println!("installing {path} r{}", d.revision);
     let dest = sdk.install(&d)?;
     println!("installed {path} r{} at {}", d.revision, dest.display());
@@ -307,6 +337,7 @@ fn install_renderer(sdk: &Sdk, opts: &Opts, update: bool) -> Result<()> {
         println!("have renderer r{} ({})", d.revision, i.lib64().display());
         return Ok(());
     }
+    accept_license(sdk, opts, &d)?;
     println!("installing renderer r{} (lib64 of the {} package)", d.revision, renderer::PACKAGE);
     // Asked again under the renderer's lock: a concurrent install may have finished meanwhile.
     let present = || installed_and_current(&renderer::installed(root), renderer::current_revision(root), d.revision).is_some();
@@ -367,10 +398,10 @@ pub fn provision_tracing(env: &Env, version: &str, opts: &Opts) -> Result<()> {
     Ok(())
 }
 
-/// The license ids the user accepted on the command line: `-accept-licenses` accepts the Android
-/// SDK license, which is what the refusal message names.
+/// The license ids the user accepted on the command line or in the environment
+/// (`SIMEE_ACCEPT_ANDROID_SDK_LICENSE`): `-accept-licenses` accepts the Android SDK license, which is what the refusal message names.
 fn accepted_licenses(opts: &Opts) -> Vec<&'static str> {
-    if opts.accept_licenses { vec![emu_sdk::dhu::SDK_LICENSE] } else { Vec::new() }
+    if opts.accept_licenses || emu_sdk::license::env_accepts() { vec![emu_sdk::dhu::SDK_LICENSE] } else { Vec::new() }
 }
 
 /// The "have" line for an installed DHU: the revision on disk, which may be newer than the plan's.
@@ -402,7 +433,7 @@ fn install_dhu(sdk: &Sdk, plan: &emu_sdk::dhu::Plan, opts: &Opts) -> Result<()> 
     if accepted_licenses(opts).is_empty() {
         bail!(
             "{} is under the Android SDK license '{}', which doesn't allow redistribution, so simee fetches it from \
-             Google only when you accept it: read the terms at https://developer.android.com/studio/terms and rerun with -accept-licenses",
+             Google only when you accept it: read the terms at https://developer.android.com/studio/terms and rerun with -accept-licenses (or set SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1)",
             dhu::PACKAGE,
             plan.license.as_ref().map_or(dhu::SDK_LICENSE, |l| l.id.as_str())
         );
@@ -415,7 +446,7 @@ fn install_dhu(sdk: &Sdk, plan: &emu_sdk::dhu::Plan, opts: &Opts) -> Result<()> 
         }
         Err(emu_sdk::Error::License(id)) => bail!(
             "{} is under the Android SDK license '{id}', which doesn't allow redistribution, so simee fetches it from \
-             Google only when you accept it: read the terms at https://developer.android.com/studio/terms and rerun with -accept-licenses",
+             Google only when you accept it: read the terms at https://developer.android.com/studio/terms and rerun with -accept-licenses (or set SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1)",
             dhu::PACKAGE
         ),
         Err(e) => Err(e.into()),
@@ -582,6 +613,80 @@ mod tests {
         let err = install_dhu(&sdk, &plan, &opts("-provision-dhu -accept-licenses")).expect_err("not the named license");
         assert!(err.to_string().contains("some-other-license"), "{err}");
         assert!(emu_sdk::dhu::executable(sdk.root()).is_none());
+        let _ = std::fs::remove_dir_all(work);
+    }
+
+    fn root(name: &str) -> sim_core::scratch::Scratch {
+        sim_core::scratch::Scratch::new(&format!("emu-provision-license-{name}"))
+    }
+
+    #[test]
+    fn a_download_without_acceptance_is_refused_naming_the_flag_and_the_license() {
+        let dir = root("refuse");
+        let err = license_gate(&dir, &emu_sdk::license::Terms::android_sdk(), false, false, None).expect_err("refused").to_string();
+        assert!(err.contains("-accept-licenses") && err.contains("SIMEE_ACCEPT_ANDROID_SDK_LICENSE"), "{err}");
+        assert!(err.contains("developer.android.com/studio/terms"), "{err}");
+    }
+
+    #[test]
+    fn the_flag_the_variable_and_a_person_each_accept_and_a_second_run_is_not_asked() {
+        let terms = emu_sdk::license::Terms::android_sdk();
+        for (flag, env) in [(true, false), (false, true)] {
+            let dir = root("accept");
+            license_gate(&dir, &terms, flag, env, None).expect("accepted");
+            license_gate(&dir, &terms, false, false, None).expect("remembered");
+        }
+        let dir = root("asked");
+        let mut asked = 0;
+        let mut yes = |_: &emu_sdk::license::Terms| {
+            asked += 1;
+            true
+        };
+        license_gate(&dir, &terms, false, false, Some(&mut yes)).expect("asked");
+        license_gate(&dir, &terms, false, false, None).expect("remembered");
+        assert_eq!(asked, 1);
+        let dir = root("no");
+        let mut no = |_: &emu_sdk::license::Terms| false;
+        assert!(license_gate(&dir, &terms, false, false, Some(&mut no)).is_err());
+    }
+
+    #[test]
+    fn a_preview_package_names_its_own_license() {
+        let dir = root("preview");
+        license_gate(&dir, &emu_sdk::license::Terms::android_sdk(), true, false, None).expect("sdk license");
+        let preview = emu_sdk::license::Terms {
+            id: "android-sdk-preview-license".into(),
+            name: "Android SDK Preview License".into(),
+            url: "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml".into(),
+            hash: None,
+        };
+        let err = license_gate(&dir, &preview, false, false, None).expect_err("another license").to_string();
+        assert!(err.contains("android-sdk-preview-license") && err.contains("Android SDK Preview License"), "{err}");
+    }
+
+    #[test]
+    fn an_install_stops_at_the_license_before_any_download() {
+        let (work, mut sdk) = dhu_sandbox("install-refuse");
+        // The manifest comes from the cache, offline: the license is read from it, nothing is fetched.
+        sdk.offline = true;
+        std::fs::create_dir_all(sdk.downloads()).expect("downloads");
+        let manifest = include_str!("../../../crates/emu-sdk/testdata/repository2-3.xml");
+        std::fs::write(sdk.cache_path(&emu_sdk::repository_url()), manifest).expect("cache");
+        let d = emu_sdk::Download {
+            path: "platform-tools".into(),
+            revision: emu_sdk::Revision { major: 1, ..emu_sdk::Revision::default() },
+            api_level: None,
+            tags: Vec::new(),
+            channel: "stable".into(),
+            url: "file:///nonexistent.zip".into(),
+            size: 1,
+            sha1: "0".repeat(40),
+        };
+        // No terminal under a test, so nobody to ask.
+        let err = install(&sdk, &opts("-provision-package platform-tools"), "platform-tools", || Ok(d)).expect_err("refused");
+        assert!(err.to_string().contains("-accept-licenses"), "{err}");
+        let fetched: Vec<_> = std::fs::read_dir(sdk.downloads()).expect("dir").flatten().map(|e| e.file_name()).collect();
+        assert_eq!(fetched.len(), 1, "only the cached manifest, no archive: {fetched:?}");
         let _ = std::fs::remove_dir_all(work);
     }
 

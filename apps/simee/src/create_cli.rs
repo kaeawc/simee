@@ -9,6 +9,7 @@ use std::io::Write;
 use anyhow::Result;
 use serde_json::{Value, json};
 
+use crate::license_cli as license;
 use crate::tooling_cli::{self, Ask, SetupArgs, ToolingCmd};
 
 type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Result<Value>;
@@ -17,6 +18,8 @@ type Call<'a> = &'a mut dyn FnMut(&str, Value) -> Result<Value>;
 pub struct Extras {
     pub install: bool,
     pub yes: bool,
+    /// `--accept-android-sdk-license`.
+    pub accept_license: bool,
 }
 
 /// The simulator OS `runtime` or `device_type` names (`tvOS 26`, `Apple TV 4K`): the OS to download.
@@ -48,7 +51,7 @@ fn lacks_runtime(error: &str) -> bool {
 
 /// `create`, installing what is missing first when asked. Returns the create's reply.
 pub fn create(mut params: Value, extras: Extras, call: Call, err: &mut dyn Write, ask: Ask) -> Result<Value> {
-    let Extras { install, yes } = extras;
+    let Extras { install, yes, accept_license } = extras;
     if !install {
         return call("create", params);
     }
@@ -56,6 +59,7 @@ pub fn create(mut params: Value, extras: Extras, call: Call, err: &mut dyn Write
     if android {
         params["install"] = json!(true);
         params["confirm"] = json!(yes);
+        license::param(&mut params, accept_license);
         let mut r = call("create", params.clone())?;
         if r["needs_confirmation"] == true {
             let items = r["install"]["results"].as_array().map(Vec::as_slice).unwrap_or_default();
@@ -66,6 +70,10 @@ pub fn create(mut params: Value, extras: Extras, call: Call, err: &mut dyn Write
                 .collect();
             confirm(ask, &format!("{}\nInstall it and create the device?", lines.join("\n")))?;
             params["confirm"] = json!(true);
+            r = call("create", params.clone())?;
+        }
+        if r["needs_license"] == true && license::ask_for_create(&r, yes, ask)? {
+            params["accept_android_sdk_license"] = json!(true);
             r = call("create", params)?;
         }
         return Ok(r);
@@ -144,7 +152,8 @@ mod tests {
 
     #[test]
     fn without_install_the_params_go_through_untouched() {
-        let (r, calls, asked) = run_create(android(), Extras { install: false, yes: false }, vec![Ok(json!({"udid": "a"}))], None);
+        let (r, calls, asked) =
+            run_create(android(), Extras { install: false, yes: false, accept_license: false }, vec![Ok(json!({"udid": "a"}))], None);
         assert_eq!(r.expect("create")["udid"], "a");
         assert_eq!(calls, [("create".to_owned(), android())]);
         assert!(asked.is_empty());
@@ -152,8 +161,12 @@ mod tests {
 
     #[test]
     fn android_asks_once_then_repeats_with_confirm() {
-        let (r, calls, asked) =
-            run_create(android(), Extras { install: true, yes: false }, vec![Ok(needs()), Ok(json!({"udid": "a"}))], Some(true));
+        let (r, calls, asked) = run_create(
+            android(),
+            Extras { install: true, yes: false, accept_license: false },
+            vec![Ok(needs()), Ok(json!({"udid": "a"}))],
+            Some(true),
+        );
         assert_eq!(r.expect("create")["udid"], "a");
         assert_eq!(asked.len(), 1);
         assert!(asked[0].contains("download 1.2 GB"), "{asked:?}");
@@ -164,13 +177,15 @@ mod tests {
 
     #[test]
     fn yes_skips_the_question_and_a_no_creates_nothing() {
-        let (r, calls, asked) = run_create(android(), Extras { install: true, yes: true }, vec![Ok(json!({"udid": "a"}))], None);
+        let (r, calls, asked) =
+            run_create(android(), Extras { install: true, yes: true, accept_license: false }, vec![Ok(json!({"udid": "a"}))], None);
         assert!(r.is_ok() && asked.is_empty());
         assert_eq!(calls[0].1["confirm"], true);
-        let (r, calls, _) = run_create(android(), Extras { install: true, yes: false }, vec![Ok(needs())], Some(false));
+        let (r, calls, _) =
+            run_create(android(), Extras { install: true, yes: false, accept_license: false }, vec![Ok(needs())], Some(false));
         assert!(r.expect_err("declined").to_string().contains("nothing was installed or created"));
         assert_eq!(calls.len(), 1);
-        let (r, _, _) = run_create(android(), Extras { install: true, yes: false }, vec![Ok(needs())], None);
+        let (r, _, _) = run_create(android(), Extras { install: true, yes: false, accept_license: false }, vec![Ok(needs())], None);
         assert!(r.expect_err("no tty").to_string().contains("--yes"));
     }
 
@@ -185,7 +200,7 @@ mod tests {
     #[test]
     fn ios_shows_the_plan_and_asks_a_person_even_with_yes_then_creates_again() {
         let (ios, replies) = ios_missing();
-        let (r, calls, asked) = run_create(ios, Extras { install: true, yes: true }, replies, Some(true));
+        let (r, calls, asked) = run_create(ios, Extras { install: true, yes: true, accept_license: false }, replies, Some(true));
         assert_eq!(r.expect("create")["udid"], "U");
         assert_eq!(asked.len(), 1, "`--yes` doesn't answer setup's question: {asked:?}");
         let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
@@ -196,17 +211,56 @@ mod tests {
     #[test]
     fn ios_without_a_terminal_refuses_even_with_yes_and_runs_nothing() {
         let (ios, replies) = ios_missing();
-        let (r, calls, _) = run_create(ios, Extras { install: true, yes: true }, replies, None);
+        let (r, calls, _) = run_create(ios, Extras { install: true, yes: true, accept_license: false }, replies, None);
         let e = r.expect_err("no person").to_string();
         assert!(e.contains("simee tooling setup --runtime tvOS"), "{e}");
         let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
         assert_eq!(names, ["create", "tooling_setup_plan"], "setup itself never ran");
     }
 
+    fn needs_license() -> Value {
+        json!({"needs_license": true, "install": {"results": [{"id": "system-image", "status": "needs_license", "license": {
+            "id": "android-sdk-license", "name": "Android Software Development Kit License Agreement",
+            "url": "https://developer.android.com/studio/terms"}}]}})
+    }
+
+    #[test]
+    fn a_license_is_asked_once_then_create_repeats_with_the_acceptance() {
+        let (r, calls, asked) = run_create(
+            android(),
+            Extras { install: true, yes: false, accept_license: false },
+            vec![Ok(needs_license()), Ok(json!({"udid": "a"}))],
+            Some(true),
+        );
+        assert_eq!(r.expect("create")["udid"], "a");
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("developer.android.com/studio/terms"), "{asked:?}");
+        assert!(
+            calls[0].1.get("accept_android_sdk_license").is_none_or(|v| v != true)
+                || std::env::var("SIMEE_ACCEPT_ANDROID_SDK_LICENSE").is_ok()
+        );
+        assert_eq!(calls[1].1["accept_android_sdk_license"], true);
+    }
+
+    #[test]
+    fn the_flag_goes_with_the_first_call_and_yes_alone_refuses_naming_it() {
+        let (r, calls, asked) =
+            run_create(android(), Extras { install: true, yes: true, accept_license: true }, vec![Ok(json!({"udid": "a"}))], None);
+        assert!(r.is_ok() && asked.is_empty());
+        assert_eq!(calls[0].1["accept_android_sdk_license"], true);
+        let (r, calls, asked) =
+            run_create(android(), Extras { install: true, yes: true, accept_license: false }, vec![Ok(needs_license())], Some(true));
+        assert!(r.expect_err("--yes is no acceptance").to_string().contains("--accept-android-sdk-license"));
+        assert_eq!((calls.len(), asked.len()), (1, 0));
+        let (r, _, _) = run_create(android(), Extras { install: true, yes: false, accept_license: false }, vec![Ok(needs_license())], None);
+        assert!(r.expect_err("no terminal").to_string().contains("--accept-android-sdk-license"));
+    }
+
     #[test]
     fn another_ios_failure_is_not_retried() {
         let ios = json!({"name": "s", "device_type": "iPhone 17"});
-        let (r, calls, _) = run_create(ios, Extras { install: true, yes: true }, vec![Err("device type not found".into())], None);
+        let (r, calls, _) =
+            run_create(ios, Extras { install: true, yes: true, accept_license: false }, vec![Err("device type not found".into())], None);
         assert!(r.is_err());
         assert_eq!(calls.len(), 1);
     }

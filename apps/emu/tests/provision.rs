@@ -98,6 +98,7 @@ impl Mirror {
             .env("ANDROID_AVD_HOME", self.root.join("avd"))
             .env("HOME", self.root.join("home"))
             .env_remove("ANDROID_SDK_ROOT")
+            .env_remove("SIMEE_ACCEPT_ANDROID_SDK_LICENSE")
             .output()
             .expect("emu runs")
     }
@@ -134,8 +135,15 @@ fn provisions_an_image_into_an_empty_sdk_and_plans_its_avd() {
     let dry = m.ok(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer", "-dry-run"]);
     assert!(dry.contains("tv-34.zip") && !m.sdk("system-images").exists(), "a dry run downloads nothing:\n{dry}");
 
-    let out = m.ok(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer", "-create-avd", "TV"]);
-    assert!(out.contains("created TV"), "{out}");
+    // No acceptance, no terminal: the license is named and nothing is downloaded (#3029).
+    let refused = m.err(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer"]);
+    assert!(refused.contains("-accept-licenses") && refused.contains("developer.android.com/studio/terms"), "{refused}");
+    assert!(!m.sdk("system-images").exists(), "refused before the image was downloaded");
+
+    let out =
+        m.ok(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer", "-create-avd", "TV", "-accept-licenses"]);
+    assert!(out.contains("created TV") && out.contains("license: Android Software Development Kit License Agreement"), "{out}");
+    assert!(m.sdk("licenses/android-sdk-license").is_file(), "the acceptance is recorded where sdkmanager records it");
     assert!(m.sdk("platform-tools/adb").is_file());
     let sysdir = m.sdk("system-images/android-34/android-tv/arm64-v8a");
     let system = std::fs::read(sysdir.join("system.img")).expect("system.img");
@@ -150,6 +158,7 @@ fn provisions_an_image_into_an_empty_sdk_and_plans_its_avd() {
     let plan = m.ok(&["-avd", "TV", "-dry-run"]);
     assert!(plan.contains("avd       TV (Android TV · TV)") && !plan.contains("multi-touch"), "{plan}");
 
+    // The acceptance was remembered for this SDK root: a later download is not asked about again.
     let again = m.ok(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer"]);
     assert!(again.contains("have system-images;android-34;android-tv;arm64-v8a") && again.contains("have platform-tools"), "{again}");
     assert!(
@@ -168,7 +177,7 @@ fn a_dry_run_names_what_a_boot_would_miss() {
         return;
     }
     let m = mirror("missing");
-    m.ok(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer", "-create-avd", "TV"]);
+    m.ok(&["-provision", "34", "-tag", "android-tv", "-abi", "arm64-v8a", "-no-renderer", "-create-avd", "TV", "-accept-licenses"]);
     std::fs::remove_file(m.sdk("system-images/android-34/android-tv/arm64-v8a/vendor.img")).expect("rm");
     let out = m.emu(&["-avd", "TV", "-dry-run"]);
     assert!(!out.status.success());

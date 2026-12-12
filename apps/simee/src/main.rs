@@ -13,6 +13,7 @@ mod create_cli;
 mod desktop_cli;
 mod doctor;
 mod fast_args;
+mod license_cli;
 mod mcp_install;
 mod mcp_safety;
 mod memory_cli;
@@ -299,6 +300,11 @@ enum Cmd {
         /// runtime's setup plan is always shown and asked of a person.
         #[arg(long, short = 'y', requires = "install")]
         yes: bool,
+        /// With --install, accept the license of what is downloaded (the Android Software Development Kit
+        /// License for most packages), which a run with no terminal or with --yes needs to download at
+        /// all. `SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1` does the same.
+        #[arg(long, requires = "install")]
+        accept_android_sdk_license: bool,
         /// Boot the device once it is made and wait for it, as `simee boot` does.
         #[arg(long)]
         boot: bool,
@@ -2839,6 +2845,7 @@ fn run(command: Cmd, transport: &mut Transport, out: &mut dyn Write, err: &mut d
             created_by,
             install,
             yes,
+            accept_android_sdk_license,
             boot,
             lcd,
             ram_mb,
@@ -2874,7 +2881,13 @@ fn run(command: Cmd, transport: &mut Transport, out: &mut dyn Write, err: &mut d
                     ("disk_mb", json!(disk_mb)),
                 ],
             );
-            let d = create_cli::create(params, create_cli::Extras { install, yes }, &mut call, err, &mut ask_a_person)?;
+            let d = create_cli::create(
+                params,
+                create_cli::Extras { install, yes, accept_license: accept_android_sdk_license },
+                &mut call,
+                err,
+                &mut ask_a_person,
+            )?;
             writeln!(out, "{}", text(&d["udid"]))?;
             if let Some(id) = d["link"]["id"].as_str() {
                 writeln!(err, "linked: {id} ({}, {})", text(&d["link"]["kind"]), text(&d["link"]["state"]))?;

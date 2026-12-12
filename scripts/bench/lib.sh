@@ -27,6 +27,10 @@
 #   Simulator.app, never runs `adb kill-server`, and stops only the PIDs it started (SIGINT first).
 # - Samples go through bench_sample; bench_finish writes the JSON and prints a Markdown table.
 
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
+
 BENCH_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 BENCH_DIR="$BENCH_REPO/scripts/bench"
 BENCH_ROUNDS=3

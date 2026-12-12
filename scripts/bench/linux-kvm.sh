@@ -53,6 +53,9 @@
 # only) and .github/workflows/bench-linux-matrix.yml (both arms, one configuration per job).
 # Reproduces docs/research/linux-kvm-bench.md.
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 . "$(dirname "$0")/lib.sh"
 image=system-images/android-36/default/x86_64
 lcd=720x1280@320

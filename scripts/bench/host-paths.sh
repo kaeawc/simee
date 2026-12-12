@@ -24,6 +24,9 @@
 # Reproduces docs/benchmarks.md "Emulator internals" (the screenshot, display stream, vsock, adb
 # and renderer-init rows; the published vsock and adb rows were measured on a 4-core Linux VM).
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 . "$(dirname "$0")/lib.sh"
 only=""
 lib64=""

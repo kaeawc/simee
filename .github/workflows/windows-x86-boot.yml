@@ -65,6 +65,9 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_NET_RETRY: 10
+  # Accepts the Android SDK License (and a preview license) for the SDK packages emu -provision
+  # downloads (#3029, #3622): CI has no terminal to ask at.
+  SIMEE_ACCEPT_ANDROID_SDK_LICENSE: "1"
   RUST_BACKTRACE: short
   RUSTUP_MAX_RETRIES: 10
 

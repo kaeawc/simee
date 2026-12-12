@@ -78,6 +78,8 @@ impl World {
             free: &|_| Some(100_000_000_000),
             minute: Some(12 * 60),
             poll: Duration::from_millis(1),
+            terms: |_, _| emu_sdk::license::Terms::android_sdk(),
+            env_accepts: false,
         }
     }
 
@@ -126,7 +128,7 @@ fn candidate(status: Status, newest: Option<Download>) -> (Package, Check) {
 }
 
 fn stage_opts(confirm: bool) -> StageOptions {
-    StageOptions { items: None, channel: "stable", confirm }
+    StageOptions { items: None, channel: "stable", confirm, accept_license: true }
 }
 
 fn apply_opts(idle: bool, confirm: bool) -> ApplyOptions {
@@ -165,6 +167,40 @@ fn stage_asks_first_and_changes_nothing_installed() {
     assert_eq!(only(&r)["revision"], "37.0.3");
     assert_eq!(w.sdk.staged().len(), 1);
     assert_eq!(w.adb(), "adb 36\n", "staging touches nothing installed");
+}
+
+#[test]
+fn staging_without_the_license_accepted_is_refused_naming_it_and_downloads_nothing() {
+    let w = World::new("stage-license");
+    let d = archive(&w.root, "37.0.3");
+    let c = [candidate(Status::Update, Some(d))];
+    let h = w.view(|| inventory(Some(false), &[]));
+    let o = StageOptions { accept_license: false, ..stage_opts(true) };
+    let r = stage(&h, &o, &c).expect("stage");
+    assert_eq!(status(&r), "needs_license", "{r}");
+    let item = only(&r);
+    assert_eq!(item["license"]["name"], "Android Software Development Kit License Agreement");
+    assert_eq!(item["license"]["url"], "https://developer.android.com/studio/terms");
+    let reason = item["reason"].as_str().expect("reason");
+    assert!(reason.contains("accept_android_sdk_license: true") && reason.contains("SIMEE_ACCEPT_ANDROID_SDK_LICENSE"), "{reason}");
+    assert!(w.sdk.staged().is_empty(), "nothing was downloaded");
+}
+
+#[test]
+fn the_variable_or_a_remembered_acceptance_lets_a_stage_go_on() {
+    if !have_unzip("the_variable_or_a_remembered_acceptance_lets_a_stage_go_on") {
+        return;
+    }
+    let w = World::new("stage-license-ok");
+    let d = archive(&w.root, "37.0.3");
+    let c = [candidate(Status::Update, Some(d))];
+    let mut h = w.view(|| inventory(Some(false), &[]));
+    let o = StageOptions { accept_license: false, ..stage_opts(true) };
+    h.env_accepts = true;
+    assert_eq!(status(&stage(&h, &o, &c).expect("stage")), "staged");
+    // Remembered for this SDK root: the same call without the variable goes on.
+    h.env_accepts = false;
+    assert_eq!(status(&stage(&h, &o, &c).expect("stage")), "staged");
 }
 
 #[test]

@@ -8,6 +8,7 @@
 
 use std::path::Path;
 
+use emu_sdk::license::{self, Consent, Terms};
 use emu_sdk::{Download, Host, Sdk};
 use serde_json::{Value, json};
 use sim_apple_tooling::tooling_apply::{self, Gate};
@@ -40,6 +41,8 @@ pub struct InstallOptions {
     pub channel: &'static str,
     pub confirm: bool,
     pub dry_run: bool,
+    /// `accept_android_sdk_license`: the caller accepts the license of what is downloaded (#3029).
+    pub accept_license: bool,
 }
 
 pub fn options(p: &Value) -> Result<InstallOptions, String> {
@@ -100,6 +103,7 @@ pub fn options(p: &Value) -> Result<InstallOptions, String> {
         channel,
         confirm: opt_bool(p, "confirm")?.unwrap_or(false),
         dry_run: opt_bool(p, "dry_run")?.unwrap_or(false),
+        accept_license: opt_bool(p, "accept_android_sdk_license")?.unwrap_or(false),
     })
 }
 
@@ -138,6 +142,32 @@ pub struct InstallView<'a> {
     pub have: &'a dyn Fn(&str, &InstallOptions) -> Option<String>,
     /// The archive to fetch for an item: `Ok(None)` when none exists for this host.
     pub resolve: &'a dyn Fn(&str, &InstallOptions) -> Resolved,
+    /// The license an archive is under.
+    pub terms: &'a dyn Fn(&Download) -> Terms,
+    /// Whether `SIMEE_ACCEPT_ANDROID_SDK_LICENSE` says yes.
+    pub env_accepts: bool,
+}
+
+/// The license gate of a download (#3029), shared by `tooling_install` and `tooling_stage`: how it
+/// was accepted, or the `needs_license` result naming the license and the next action. A person is
+/// never asked here (an API call has no terminal): the CLI asks and repeats the call.
+pub(super) fn license_check(
+    root: &Path,
+    t: &Terms,
+    accept: bool,
+    env: bool,
+    id: &str,
+    package: &str,
+    rev: &str,
+) -> Result<license::Via, Value> {
+    let mut consent = Consent { flag: accept, env, how: "`accept_android_sdk_license: true`", ask: None };
+    license::require(root, t, &mut consent).map_err(|e| {
+        result(
+            id,
+            "needs_license",
+            json!({"reason": e.to_string(), "package": package, "revision": rev, "license": {"id": t.id, "name": t.name, "url": t.url}}),
+        )
+    })
 }
 
 /// The result of an item the SDK already has.
@@ -163,11 +193,18 @@ pub fn run(h: &InstallView, o: &InstallOptions) -> Result<Value, String> {
         "method": "tooling_install",
         "done": count("installed"),
         "needs_confirmation": count("needs_confirmation") > 0,
+        "needs_license": count("needs_license") > 0,
         "results": results,
     });
     if count("needs_confirmation") > 0 {
         out["note"] =
             json!("nothing was installed for the items that need confirmation: ask a person, then repeat the call with `confirm: true`");
+    }
+    if count("needs_license") > 0 {
+        out["license_note"] = json!(
+            "nothing was downloaded for the items that need a license: read it at the URL each names, then repeat the call with \
+             `accept_android_sdk_license: true` (or set SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1 where simee runs)"
+        );
     }
     if let Some(p) = &rules.problem {
         out["policy_note"] = json!(p);
@@ -206,12 +243,27 @@ fn install_one(h: &InstallView, o: &InstallOptions, rules: &Rules, item: &str, s
         }
         Gate::Go { .. } => {}
     }
+    // The pinned adb simee builds is not a Google package: no Google license covers it.
+    let terms = (!matches!(how, How::Adb(_))).then(|| (h.terms)(&d));
     let need = tooling_apply::space_needed(d.size);
     if let Err(why) = tooling_apply::check_space((h.free)(h.sdk.root()), need, &format!("{} r{rev}", d.path)) {
         return result(item, "refused", json!({"reason": why, "package": d.path, "revision": rev, "space_needed": need}));
     }
     if o.dry_run {
-        return result(item, "would_install", json!({"package": d.path, "revision": rev, "archive_bytes": d.size, "url": d.url}));
+        let mut fields = json!({"package": d.path, "revision": rev, "archive_bytes": d.size, "url": d.url});
+        if let Some(t) = &terms {
+            fields["license"] = json!(t.line());
+        }
+        return result(item, "would_install", fields);
+    }
+    // The license comes before the first byte: a refusal names it and the next action. A person is
+    // never asked here (there is no terminal on an API call), the CLI asks and repeats the call.
+    let mut via = None;
+    if let Some(t) = &terms {
+        match license_check(h.sdk.root(), t, o.accept_license, h.env_accepts, item, &d.path, &rev) {
+            Ok(v) => via = Some(v),
+            Err(refused) => return refused,
+        }
     }
     // The SDK root is made on the first write, not for a dry run or a refusal.
     if let Err(e) = std::fs::create_dir_all(h.sdk.root()) {
@@ -223,6 +275,9 @@ fn install_one(h: &InstallView, o: &InstallOptions, rules: &Rules, item: &str, s
         canceled: Some(std::sync::Arc::new(call_canceled)),
         progress: Some(std::sync::Arc::new(move |m| call_step("installing", step.0, step.1, format!("{name}: {m}")))),
     };
+    if let (Some(t), Some(v)) = (&terms, via) {
+        call_step("installing", step.0, step.1, format!("{item}: license {} (accepted: {})", t.line(), v.name()));
+    }
     // The download can take minutes: a package that appeared meanwhile is `have`, never replaced.
     let installed = match &how {
         How::Package => sdk.install_new(&d),
@@ -235,6 +290,7 @@ fn install_one(h: &InstallView, o: &InstallOptions, rules: &Rules, item: &str, s
             item,
             "installed",
             json!({"package": d.path, "revision": rev, "dir": dir, "bytes": d.size,
+                   "license": terms.as_ref().map(|t| json!({"id": t.id, "name": t.name, "url": t.url, "accepted": via.map(license::Via::name)})),
                    "next": if item == IMAGE { "`create` with `system_image` makes a device on it" } else { "ready" }}),
         ),
         Err(emu_sdk::Error::Canceled) => {
@@ -255,6 +311,11 @@ pub fn host_have(sdk: &Sdk, item: &str, o: &InstallOptions) -> Option<String> {
         PLATFORM_TOOLS => sdk.is_installed(&emu_sdk::install_dir(PLATFORM_TOOLS)).then(|| "platform-tools".to_owned()),
         _ => emu_sdk::renderer::choose_lenient(root).map(|c| c.lib64.display().to_string()),
     }
+}
+
+/// The license `d` is under, from the manifest it was resolved from.
+pub fn host_terms(sdk: &Sdk, d: &Download) -> Terms {
+    sdk.terms_of(d)
 }
 
 pub fn host_resolve(sdk: &Sdk, item: &str, o: &InstallOptions) -> Resolved {

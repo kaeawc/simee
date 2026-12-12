@@ -36,6 +36,9 @@
 # one ungated download: it says the host reaches the network, and is not a publishable number.
 # A full run (3 rounds) takes about two hours on 4 vCPUs and needs about 20 GB free.
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 dir=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$dir/../.." && pwd)
 out=${BENCH_OUT:-$repo/bench/results}

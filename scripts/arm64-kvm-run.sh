@@ -25,6 +25,9 @@
 # so in host.txt. --kind names the host in the directory (default: the DMI product name, else the
 # virt kind). Exits non-zero when a step fails; later steps still run where they can.
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 
 argv=("$@")
 apis="36 33 30"

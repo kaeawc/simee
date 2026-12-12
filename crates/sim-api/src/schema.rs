@@ -499,6 +499,8 @@ fn param_type(method: &str, name: &str) -> Option<Ty> {
         "api" | "abi" => Str,
         "wait_secs" => Int,
         "confirm" => Bool,
+        // tooling_install and create (#3029): the caller accepts the license of what is downloaded
+        "accept_android_sdk_license" => Bool,
         // create (#2374): install a missing system image first; boot the new device
         "install" | "boot" if method == "create" => Bool,
         // tooling_apply {platform: ios} (#867)

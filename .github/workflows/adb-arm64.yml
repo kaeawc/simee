@@ -27,6 +27,11 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  # Accepts the Android SDK License (and a preview license) for the SDK packages emu -provision
+  # downloads (#3029, #3622): CI has no terminal to ask at.
+  SIMEE_ACCEPT_ANDROID_SDK_LICENSE: "1"
+
 jobs:
   build:
     if: ${{ github.event_name != 'schedule' }}

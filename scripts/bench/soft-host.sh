@@ -46,6 +46,9 @@
 # Reproduces docs/research/cloud-hosts.md; the boot and idle rows are the ones of
 # scripts/bench/software-mode.sh and api-steps.sh --android, taken the way a user starts a device.
 set -uo pipefail
+# Provisioning downloads Android SDK packages under the Android SDK License (https://developer.android.com/studio/terms);
+# this unattended script accepts it (#3029).
+export SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1
 . "$(dirname "$0")/lib.sh"
 
 # The pinned QEMU: the same release as .github/workflows/software-mode.yml.

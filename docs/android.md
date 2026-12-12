@@ -558,6 +558,20 @@ emu -create-avd NAME -sysdir ... -no-golden             # a pristine first boot:
 emu -create-avd NAME -sysdir ... -profile software-lite # a phone for software mode: 540x960, 30 Hz (below)
 ```
 
+**The license (#3029, #3622).** Every package `-provision`, `-provision-package` and
+`-provision-renderer` downloads from Google is under a license the repository manifest names
+(the [Android Software Development Kit License](https://developer.android.com/studio/terms), or a
+preview or vendor license that names itself). Before the first download emu prints its name and
+URL. At a terminal it asks once; with no terminal it downloads nothing and refuses naming
+`-accept-licenses` and `SIMEE_ACCEPT_ANDROID_SDK_LICENSE=1` (`simee tooling install` and
+`simee create --install`: `--accept-android-sdk-license`; the API and MCP:
+`accept_android_sdk_license: true`). An acceptance is recorded the way `sdkmanager --licenses`
+records it: `<sdk>/licenses/<license id>` gets a line holding the SHA-1 of the license text as
+sdkmanager reads it (whitespace trimmed and collapsed; `24333f8a63b6825ea9c5514f83c2829b004d1fee`
+for the current Android SDK License). So an SDK set up by Android Studio or `sdkmanager` needs no
+flag, a later simee run isn't asked again, and the stock tools see simee's acceptance. A revised
+license text has a new hash and asks again. `-dry-run` names the license and needs no acceptance.
+
 `-create-avd` (and `-provision ... -create-avd`) also keeps one settled "golden" user data per
 system image: the first AVD of an image boots to the launcher (with adb, twice: #2720) and is stopped, and every later
 AVD of that image starts from a copy-on-write clone of it, skipping the first boot's extra minutes

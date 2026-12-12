@@ -84,6 +84,8 @@ impl World {
                 free: &|_| Some(100_000_000_000),
                 minute: Some(12 * 60),
                 poll: Duration::from_millis(1),
+                terms: |_, _| emu_sdk::license::Terms::android_sdk(),
+                env_accepts: false,
             },
             sized: Box::new(move || scan(true)),
             running_dir: Some(self.root.join("running")),
