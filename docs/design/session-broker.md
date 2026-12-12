@@ -641,7 +641,7 @@ the last idle member or both pass a cap. Boots it decides on then join the farm 
 
 ## Admission and the host verdict
 
-`sim_core::broker::admission::decide(snapshot, request, verdict) -> Decision` is pure. In order:
+`sim_core::broker::admission::decide(snapshot, request, verdict, now) -> Decision` is pure (#3329). In order:
 
 1. Normalize and resolve the requirement; an unsatisfiable one is refused now, before anything is
    reserved (not retryable).
@@ -664,6 +664,13 @@ the last idle member or both pass a cap. Boots it decides on then join the farm 
        retryable `host_backoff`.
 6. The receipt records the decision, the verdict and every reason at each check, and how long
    each wait took.
+
+A decision is advice, not a reservation: the broker carries it out in one store transaction. An
+eviction only deletes the idle member; once it is gone the broker decides again on a fresh
+snapshot, which then creates. Eviction is advised only under `admit`, so a warm device is never
+destroyed for a create that `hold` or `backoff` would stop. A `device_cap` of 0 admits nothing: no
+reuse, no reset wait, idle members are evicted. The retryable refusals' `retry_after_ms` are 5 s
+(`session_cap`, `device_cap`), 10 s (`host_hold`) and 30 s (`host_backoff`).
 
 The verdict also drives the pool policy, so warm devices never compete with sessions for the host:
 
