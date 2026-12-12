@@ -8,6 +8,8 @@
 //!   zygote, from native ones) and each process's `/proc/<pid>/stat` and `statm` ([`COMMAND`]).
 //!   [`parse_snapshot`] reads it and [`Tracker`] turns two snapshots into an app's CPU over the
 //!   time between them and its resident memory. The shell user can read both files.
+//!   [`stream_command`] is the resident form (#678): one guest shell that runs the same pass every
+//!   few seconds on one adb session, each pass ended by [`PASS_END`], which [`Passes`] splits.
 //!
 //! The store (#664) has no app dimension: an app's series is the metric
 //! `app.<bundle or package>.<metric>` ([`metric`]), which `perf_series {app}` reads.
@@ -96,6 +98,49 @@ impl AppSample {
 /// `/proc/uptime`, then one `stat|statm` line per process (`read` is a shell builtin: no process
 /// per file).
 pub const COMMAND: &str = "ps -A -o PID,PPID,NAME; echo @stat; read -r u _ < /proc/uptime; echo $u; for d in /proc/[0-9]*; do read -r s < $d/stat && read -r m < $d/statm && echo \"$s|$m\"; done 2>/dev/null";
+
+/// The line that ends each pass of [`stream_command`].
+pub const PASS_END: &str = "@end";
+
+/// The resident form of [`COMMAND`] (#678): one guest shell that runs the pass, prints
+/// [`PASS_END`], and waits `every_s` seconds with the shell's own `read -t` on its input (no
+/// `sleep` process per pass), so a stream of samples costs one adb session instead of one per
+/// sample. The host holds that input open and never writes to it: when the host closes it or the
+/// session ends, `read` sees the end of input and the loop exits, so no pass outlives its reader.
+pub fn stream_command(every_s: u32) -> String {
+    format!("while :; do {COMMAND}; echo {PASS_END}; read -r -t {} _; [ $? -gt 128 ] || exit 0; done", every_s.max(1))
+}
+
+/// Splits [`stream_command`]'s output into snapshots, a line at a time. A pass that grows past
+/// [`Passes::MAX`] (a stream that lost its marks) is dropped, not kept in memory.
+#[derive(Debug, Default)]
+pub struct Passes {
+    buf: String,
+    overflow: bool,
+}
+
+impl Passes {
+    /// The most one pass may hold: about 100 bytes a process, so 20,000 processes.
+    pub const MAX: usize = 2 << 20;
+
+    /// Adds one line of output; the snapshot of the pass it ends, if it ends one that parses.
+    pub fn line(&mut self, line: &str) -> Option<Snapshot> {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line == PASS_END {
+            let whole = !std::mem::take(&mut self.overflow);
+            let pass = std::mem::take(&mut self.buf);
+            return whole.then(|| parse_snapshot(&pass)).flatten();
+        }
+        if self.overflow || self.buf.len() + line.len() + 1 > Self::MAX {
+            self.overflow = true;
+            self.buf.clear();
+            return None;
+        }
+        self.buf.push_str(line);
+        self.buf.push('\n');
+        None
+    }
+}
 
 /// One guest process.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +363,44 @@ mod tests {
         // gms's process is untouched: no CPU, and a process older than the last snapshot that is new
         // to the tracker would have been a baseline, not a burst.
         assert_eq!(b[1].cpu_pct, Some(0.0));
+    }
+
+    #[test]
+    fn a_stream_is_split_into_one_snapshot_per_pass() {
+        let mut passes = Passes::default();
+        let mut got = Vec::new();
+        let two = format!("{ANDROID}{PASS_END}\r\n{}{PASS_END}\n", ANDROID.replace("12345.67", "12350.67"));
+        for l in two.lines() {
+            got.extend(passes.line(l));
+        }
+        assert_eq!(got.len(), 2);
+        assert_eq!((got[0].uptime_s, got[1].uptime_s), (12345.67, 12350.67));
+        assert_eq!(got[1].procs, parse_snapshot(ANDROID).expect("snapshot").procs);
+        // A pass with no `@stat` (the guest's shell failed) gives nothing and the next one parses.
+        assert_eq!(passes.line("sh: ps: not found"), None);
+        assert_eq!(passes.line(PASS_END), None);
+        let last: Vec<Snapshot> = ANDROID.lines().chain([PASS_END]).filter_map(|l| passes.line(l)).collect();
+        assert_eq!(last.len(), 1);
+    }
+
+    #[test]
+    fn a_pass_past_the_cap_is_dropped_and_the_next_one_parses() {
+        let mut passes = Passes::default();
+        let line = "x".repeat(4096);
+        for _ in 0..=Passes::MAX / 4096 {
+            assert_eq!(passes.line(&line), None);
+        }
+        assert!(passes.buf.is_empty(), "nothing past the cap is kept");
+        assert_eq!(ANDROID.lines().filter_map(|l| passes.line(l)).count(), 0, "still the overflowing pass");
+        assert_eq!(passes.line(PASS_END), None, "the overflowing pass is dropped whole");
+        assert_eq!(ANDROID.lines().chain([PASS_END]).filter_map(|l| passes.line(l)).count(), 1);
+    }
+
+    #[test]
+    fn the_stream_command_runs_the_one_shot_pass_and_waits_on_its_input() {
+        let c = stream_command(5);
+        assert!(c.contains(COMMAND) && c.contains("echo @end") && c.contains("read -r -t 5 _"), "{c}");
+        assert!(stream_command(0).contains("-t 1 "), "never a busy loop");
     }
 
     #[test]
