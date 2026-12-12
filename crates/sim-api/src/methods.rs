@@ -588,7 +588,13 @@ pub const METHODS: &[(&str, &str, &str)] = &[
         "device, name, admission?(ignore|refuse), created_by?; iOS: set?",
         "Create a device as a copy of a shut-down one. iOS: a simulator (data, settings, apps; APFS clones of its files); Android: an AVD \
          from a golden that has booted under simee (copy-on-write clones of its disks). A booted-once template's copies skip the \
-         first-boot work. created_by tags the copy as `create`'s does (#1495); the template's own tag never carries over. Returns \
+         first-boot work. iOS: the copy is then relocated (#3278): its data recorded the template's UDID (the LaunchServices store \
+         maps Safari's and every system app's data container through it, symlinks and system databases too), so the template's \
+         UDID is rewritten to the copy's in place in every file and symlink outside `var/db/diagnostics`, each SQLite write-ahead \
+         log checkpointed first; the reply's `relocated` says what changed (`files`, `links`, `checkpointed`, `relocate_s`, and \
+         `checkpoint_failed` when a log couldn't be folded in), and a copy that can't be relocated is deleted and the call fails. \
+         `boot_many {clone_from}` relocates its clones the same way. created_by tags the copy as `create`'s does (#1495); the \
+         template's own tag never carries over. Returns \
          the copy with `admission`, as `create` does",
     ),
     (

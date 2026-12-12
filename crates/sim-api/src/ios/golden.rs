@@ -342,7 +342,7 @@ impl ClonePlan {
     /// the clone failed.
     pub(crate) fn make(&self, ctx: &Context, name: &str) -> Result<Device, String> {
         let t = Instant::now();
-        let made = ctx.device(&self.golden_udid).map_err(err).and_then(|g| ctx.clone_device(&g, name).map_err(err));
+        let made = ctx.device(&self.golden_udid).map_err(err).and_then(|g| super::clone_isolation::clone(ctx, &g, name)).map(|(d, _)| d);
         match made {
             Ok(d) => {
                 self.record(name, Outcome::Made { udid: d.info().udid, clone_s: round(t.elapsed().as_secs_f64()) });

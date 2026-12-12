@@ -55,6 +55,8 @@ pub mod carplay;
 pub mod cert;
 pub mod clipboard;
 pub mod clock;
+#[cfg(not(target_family = "wasm"))]
+pub mod clone_relocate;
 pub mod clone_slots;
 pub mod codesign;
 pub mod colorvision;

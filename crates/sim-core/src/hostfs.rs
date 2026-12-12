@@ -70,6 +70,19 @@ pub fn read_to_string_rewritten(path: &std::path::Path) -> std::io::Result<Strin
     retry_denied(attempts, || std::fs::read_to_string(path))
 }
 
+/// Makes `link` a symbolic link to `target` (`symlink(2)`). Windows answers `Unsupported`: its
+/// links are typed (file or directory) and need a privilege, and nothing there calls this yet
+/// (an iOS clone's links are retargeted on macOS only).
+pub fn symlink(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::symlink(target, link);
+    #[cfg(not(unix))]
+    return Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("making the symbolic link {} to {} needs a unix host", link.display(), target.display()),
+    ));
+}
+
 /// Bytes the filesystem allocated to the file (`st_blocks`), so a sparse file counts its data
 /// only. Windows reports the length: std has no allocated size there.
 pub fn allocated_bytes(meta: &Metadata) -> u64 {

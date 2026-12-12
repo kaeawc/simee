@@ -152,6 +152,23 @@ that clones each one (`clonefileat`) and copies its directory's metadata (`mkdir
 `fchmod`, `fchown`, `fsetattrlist`, xattrs) one at a time, on one serial queue per device. Each
 clone has its own queue, so the service runs clones side by side (4 at once: ~4.7 s each).
 
+The copy is verbatim, and a booted-once template's data records its own UDID in absolute paths:
+the LaunchServices store (`var/db/lsd/*.csstore`) maps Safari's and every system app's data
+container into the template's directory, and 40 to 100 other files (FrontBoard's application
+state, Spotlight's stores, MobileAsset's lockers, preferences) and 5 to 12 symlinks
+(`Library/Logs`, Photos, MobileAsset locks) carry it, more the longer the template ran (two
+templates on iOS 27.2). An unrelocated clone booted on iOS 27.2 wrote
+into its *template's* directory: a page opened in the clone's Safari landed in the template's
+WebKit cache and nowhere in the clone, and 190 of the template's files changed (#3278). So simee
+relocates each clone after copying it (`clone`, and `boot_many {clone_from}`'s clones): the
+template's UDID becomes the clone's in place, in every file (ASCII and UTF-16) and symlink target
+outside `var/db/diagnostics`, with each SQLite write-ahead log checkpointed first (WAL frames are
+checksummed). Both are UDIDs, so no byte moves, and only the changed bytes are written, so the
+clone still shares every other block with its template. A clone that can't be relocated is
+deleted. Defaults written with `defaults write` were never affected: cfprefsd resolves the
+device's own `Library/Preferences`. What relocation adds to a clone's time is under "Not yet
+measured".
+
 ### Goldens
 
 `golden_ensure {device_type, runtime}` (`simee golden ensure`) keeps that template for you: the
