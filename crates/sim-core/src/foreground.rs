@@ -339,14 +339,31 @@ fn drop_empty(node: &mut A11yNode) {
 
 /// Whether SpringBoard shows the App Switcher: its `AppSwitcherContentView` holds a scaled-down
 /// card (`card:<...>`). SpringBoard keeps full-size cards behind a foreground app, so only a card
-/// narrower than nine tenths of the content view counts.
+/// narrower than nine tenths of the content view counts. Two kinds of iPad card don't:
+///
+/// - a card whose value is `Stashed`: a window Home parked (Windowed Apps), scaled like a
+///   switcher card;
+/// - iPad Stage Manager's strip. With no switcher open it keeps scaled cards, the strip's under
+///   0.15 of the content view's width and wholly inside it; opening the switcher moves them partly
+///   off screen and enlarges them. A content view showing a strip card isn't the switcher.
+///
+/// The rules follow AutoMobile's App Switcher classifier and its captures
+/// (`testdata/app-switcher/`).
 pub fn app_switcher(o: &Observation) -> bool {
     let mut content: Vec<Bounds> = Vec::new();
     let mut cards: Vec<Bounds> = Vec::new();
     for w in o.windows.iter().filter(|w| w.kind != WindowKind::Application) {
         collect(&w.root, &mut content, &mut cards);
     }
-    content.iter().any(|c| cards.iter().any(|k| k.width * 10 < c.width * 9))
+    content.iter().any(|c| !stage_manager_strip(c, &cards) && cards.iter().any(|k| k.width * 10 < c.width * 9))
+}
+
+/// The value of a card whose window Home parked.
+const STASHED: &str = "Stashed";
+
+/// Whether a Stage Manager strip card, narrower than 0.15 of `content`, lies wholly inside it.
+fn stage_manager_strip(content: &Bounds, cards: &[Bounds]) -> bool {
+    cards.iter().any(|k| k.x >= content.x && k.x + k.width <= content.x + content.width && k.width * 20 < content.width * 3)
 }
 
 fn collect(n: &A11yNode, content: &mut Vec<Bounds>, cards: &mut Vec<Bounds>) {
@@ -356,7 +373,7 @@ fn collect(n: &A11yNode, content: &mut Vec<Bounds>, cards: &mut Vec<Bounds>) {
     {
         if id == "AppSwitcherContentView" {
             content.push(b);
-        } else if id.starts_with("card:") {
+        } else if id.starts_with("card:") && n.value.as_deref() != Some(STASHED) {
             cards.push(b);
         }
     }
@@ -688,6 +705,129 @@ mod tests {
         assert_eq!((f.bundle_id.as_deref(), f.pid, f.locked, f.screen_on), (Some(SPRINGBOARD), Some(40), Some(true), Some(false)));
         assert_eq!(f.keyguard_showing, Some(true));
         assert_eq!(ios(None, None, None, None), Foreground::default());
+    }
+
+    /// SpringBoard's tree from a capture in `testdata/app-switcher/` (PROVENANCE.md), as its
+    /// system window.
+    fn capture(name: &str) -> A11yNode {
+        let path = format!("{}/testdata/app-switcher/{name}.txt", env!("CARGO_MANIFEST_DIR"));
+        let dump = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        crate::a11y::xcui_debug::parse(&dump).unwrap_or_else(|e| panic!("{path}: {e}"))
+    }
+
+    fn springboard_shows_switcher(root: A11yNode) -> bool {
+        app_switcher(&observation(vec![window(40, SPRINGBOARD, WindowKind::System, root)]))
+    }
+
+    /// Calls `f` on every `card:` node under `n`.
+    fn each_card(n: &mut A11yNode, f: &mut impl FnMut(&mut A11yNode)) {
+        if n.identifier.as_deref().is_some_and(|id| id.starts_with("card:")) {
+            f(n);
+        }
+        for c in &mut n.children {
+            each_card(c, f);
+        }
+    }
+
+    /// AutoMobile's 13 recent-apps captures (11 files: two of its captures are byte-identical
+    /// copies) give AutoMobile's answer.
+    #[test]
+    fn app_switcher_captures() {
+        let cases = [
+            ("ios26_5-safari-foreground-no-switcher", false),
+            ("ios26_5-safari-switcher-open", true),
+            ("ios27_0-home-screen-no-switcher", false),
+            ("ios27_0-safari-foreground-no-switcher", false),
+            ("ios27_0-safari-switcher-open", true),
+            ("ios27_2-ipad-stage-manager-files-focused", false),
+            ("ios27_2-ipad-stage-manager-reminders-focused", false),
+            ("ios27_2-ipad-stage-manager-strip-no-switcher", false),
+            ("ios27_2-ipad-stage-manager-switcher-open", true),
+            // A floating window in front, with a scaled card and no value. AutoMobile's
+            // TypeScript classifier reads it as the switcher too; its Swift twin doesn't, by an
+            // iPad-only rule (a card with no value is a live window) this check can't apply
+            // without knowing it runs on an iPad (#3747).
+            ("ios27_2-ipad-windowed-files-floating-focused", true),
+            ("ios27_2-ipad-windowed-files-parked-after-home", false),
+        ];
+        for (name, open) in cases {
+            let root = capture(name);
+            assert_eq!(springboard_shows_switcher(root.clone()), open, "{name}");
+            // The runner reads some switchers' cards with no value; the answer holds without them.
+            if name != "ios27_2-ipad-windowed-files-parked-after-home" {
+                let mut bare = root;
+                each_card(&mut bare, &mut |c| c.value = None);
+                assert_eq!(springboard_shows_switcher(bare), open, "{name} without card values");
+            }
+        }
+    }
+
+    /// The window Home parked: its scaled card is a switcher card but for its `Stashed` value.
+    #[test]
+    fn app_switcher_skips_a_stashed_card() {
+        let mut root = capture("ios27_2-ipad-windowed-files-parked-after-home");
+        let mut stashed = 0;
+        each_card(&mut root, &mut |c| stashed += usize::from(c.value.as_deref() == Some("Stashed")));
+        assert!(stashed > 0);
+        assert!(!springboard_shows_switcher(root.clone()));
+        each_card(&mut root, &mut |c| c.value = Some("Active".into()));
+        assert!(springboard_shows_switcher(root));
+        // A synthetic scaled card, Active and Stashed.
+        let card = |value: &str| {
+            let mut card = node(Some("card:com.apple.Preferences:"), (700, 1500), vec![]);
+            card.value = Some(value.into());
+            node(Some("AppSwitcherContentView"), (1179, 2556), vec![card])
+        };
+        assert!(springboard_shows_switcher(card("Active")));
+        assert!(!springboard_shows_switcher(card("Stashed")));
+    }
+
+    /// Stage Manager with no switcher open: every card is Active and scaled, the stage's
+    /// included; only the two small strip cards say it isn't the switcher.
+    #[test]
+    fn app_switcher_stage_manager_strip() {
+        fn drop_strip(n: &mut A11yNode) {
+            n.children.retain(|c| {
+                !(c.identifier.as_deref().is_some_and(|id| id.starts_with("card:")) && c.bounds.is_some_and(|b| b.width < 100))
+            });
+            n.children.iter_mut().for_each(drop_strip);
+        }
+        let mut root = capture("ios27_2-ipad-stage-manager-strip-no-switcher");
+        let mut values = vec![];
+        each_card(&mut root, &mut |c| values.push(c.value.clone()));
+        assert!(values.len() > 2 && values.iter().all(|v| v.as_deref() == Some("Active")), "{values:?}");
+        assert!(!springboard_shows_switcher(root.clone()));
+        drop_strip(&mut root);
+        let mut left = 0;
+        each_card(&mut root, &mut |_| left += 1);
+        assert_eq!(left, values.len() - 2);
+        assert!(springboard_shows_switcher(root));
+        // A small card wholly inside the content view hides the switcher; one partly off its
+        // left edge, as when the switcher opens in Stage Manager, doesn't.
+        let strip = |x: i32| {
+            let mut small = node(Some("card:com.apple.DocumentsApp:"), (60, 170), vec![]);
+            small.bounds = Some(Bounds { x, y: 440, width: 60, height: 170 });
+            node(Some("AppSwitcherContentView"), (1032, 1376), vec![node(Some("card:com.apple.reminders:"), (636, 1008), vec![]), small])
+        };
+        assert!(!springboard_shows_switcher(strip(18)));
+        assert!(springboard_shows_switcher(strip(-30)));
+        // A card at 0.15 of the content view's width is no longer a strip card.
+        let wide = node(Some("AppSwitcherContentView"), (1000, 1376), vec![node(Some("card:a"), (150, 200), vec![])]);
+        assert!(springboard_shows_switcher(wide));
+        let narrow = node(Some("AppSwitcherContentView"), (1000, 1376), vec![node(Some("card:a"), (149, 200), vec![])]);
+        assert!(!springboard_shows_switcher(narrow));
+    }
+
+    /// No content view, an empty tree, or a card at nine tenths of the content view: not the
+    /// switcher.
+    #[test]
+    fn app_switcher_needs_a_content_view_and_a_scaled_card() {
+        assert!(!springboard_shows_switcher(node(Some("card:com.apple.Preferences:"), (275, 599), vec![])));
+        assert!(!springboard_shows_switcher(node(None, (402, 874), vec![])));
+        assert!(!app_switcher(&observation(vec![])));
+        let at = |w| node(Some("AppSwitcherContentView"), (400, 874), vec![node(Some("card:a"), (w, 599), vec![])]);
+        assert!(!springboard_shows_switcher(at(360)));
+        assert!(springboard_shows_switcher(at(359)));
     }
 
     /// The home screen: RunningBoard makes the widget renderer focal and the helper sees its
